@@ -143,6 +143,17 @@ class _WinMusicVideoDecoder:
                                 if ptr.value and clen.value >= need:
                                     raw = ctypes.string_at(ptr.value, need)
                                     im = Image.frombytes("RGB", (self._vw, self._vh), raw, "raw", "BGRX")
+                                    target_ar = self.out_w / max(1, self.out_h)
+                                    src_ar = self._vw / max(1, self._vh)
+                                    if abs(src_ar - target_ar) > 0.02:
+                                        if src_ar > target_ar:
+                                            nw = max(1, int(round(self._vh * target_ar)))
+                                            x0 = (self._vw - nw) // 2
+                                            im = im.crop((x0, 0, x0 + nw, self._vh))
+                                        else:
+                                            nh = max(1, int(round(self._vw / target_ar)))
+                                            y0 = (self._vh - nh) // 2
+                                            im = im.crop((0, y0, self._vw, y0 + nh))
                                     im = im.resize((self.out_w, self.out_h), Image.Resampling.BILINEAR)
                                     ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p)(vt_b[4])(buf)
                                     return im
@@ -220,6 +231,18 @@ class _MacMusicVideoDecoder:
                 if cg_img is None:
                     return None
                 q = self._Quartz
+                iw = max(1, int(q.CGImageGetWidth(cg_img)))
+                ih = max(1, int(q.CGImageGetHeight(cg_img)))
+                target_ar = self.out_w / max(1, self.out_h)
+                src_ar = iw / ih
+                if abs(src_ar - target_ar) > 0.02:
+                    if src_ar > target_ar:
+                        cw = int(round(ih * target_ar))
+                        crop_r = q.CGRectMake(float((iw - cw) // 2), 0.0, float(cw), float(ih))
+                    else:
+                        ch = int(round(iw / target_ar))
+                        crop_r = q.CGRectMake(0.0, float((ih - ch) // 2), float(iw), float(ch))
+                    cg_img = q.CGImageCreateWithImageInRect(cg_img, crop_r) or cg_img
                 cs = q.CGColorSpaceCreateDeviceRGB()
                 buf = bytearray(self.out_w * self.out_h * 4)
                 binfo = q.kCGBitmapByteOrder32Big | q.kCGImageAlphaNoneSkipLast
@@ -327,8 +350,8 @@ def _make_radial_blob(w: int, h: int, rgb: tuple, power: float = 1.85) -> Image.
 class AlbumBackdropEngine:
     """Renders a 60 FPS darkened 2-blob, Video Reel, or Music Video animated backdrop underneath ambient light & lyrics."""
 
-    SRC_W = 640
-    SRC_H = 360
+    SRC_W = 960
+    SRC_H = 540
 
     def __init__(self, config_manager=None):
         self.cfg_mgr = config_manager
@@ -376,6 +399,7 @@ class AlbumBackdropEngine:
 
         # Pre-baked animated cover art + 2 matching luminous blobs + Video Reel light-leak & grain
         self._base_bg = None
+        self._blob_base = None
         self._cover_src = None
         self._blob_1 = None
         self._blob_2 = None
@@ -384,19 +408,20 @@ class AlbumBackdropEngine:
         self._tmp_a = Image.new("RGB", (self.SRC_W, self.SRC_H), (0, 0, 0))
         self._tmp_b = Image.new("RGB", (self.SRC_W, self.SRC_H), (0, 0, 0))
         self._vig_mul = self._build_vignette_mul()
+        self._mv_vig_mul = self._build_vignette_mul(edge_level=205)
 
         self.reload_from_config()
 
     def _build_vinyl_sheen(self):
         """Creates a soft studio diagonal light reflection for the turntable LP."""
-        sz = 312
+        sz = 468
         img = Image.new("RGBA", (sz, sz), (0, 0, 0, 0))
         d = ImageDraw.Draw(img)
         cx, cy = sz // 2, sz // 2
-        d.pieslice([10, 10, sz - 10, sz - 10], 215, 250, fill=(255, 255, 255, 34))
-        d.pieslice([10, 10, sz - 10, sz - 10], 35, 70, fill=(255, 255, 255, 30))
-        d.ellipse([cx - 66, cy - 66, cx + 66, cy + 66], fill=(0, 0, 0, 0))
-        return img.filter(ImageFilter.GaussianBlur(radius=6))
+        d.pieslice([14, 14, sz - 14, sz - 14], 215, 250, fill=(255, 255, 255, 34))
+        d.pieslice([14, 14, sz - 14, sz - 14], 35, 70, fill=(255, 255, 255, 30))
+        d.ellipse([cx - 98, cy - 98, cx + 98, cy + 98], fill=(0, 0, 0, 0))
+        return img.filter(ImageFilter.GaussianBlur(radius=8))
 
     def _download_mv_worker(self, url: str, gen: int):
         if not url:
@@ -442,13 +467,23 @@ class AlbumBackdropEngine:
                 elif IS_MAC:
                     dec = _MacMusicVideoDecoder(out_p, self.SRC_W, self.SRC_H)
                 if dec is not None:
+                    # Skip black intro fade frames so paused / initial MV snapshots are never blank
+                    first_fr = None
+                    for _ in range(18):
+                        cand = dec.next_frame()
+                        if cand is None:
+                            break
+                        first_fr = cand
+                        st_px = cand.resize((24, 14)).convert("L").getdata()
+                        if (sum(st_px) / max(1, len(st_px))) > 20.0:
+                            break
                     with self._mv_frame_lock:
                         if gen == self._mv_gen:
                             if self._mv_decoder:
                                 self._mv_decoder.close()
                             self._mv_decoder = dec
                             self._mv_local_path = out_p
-                            self._mv_frame = None
+                            self._mv_frame = first_fr
                         else:
                             dec.close()
         except Exception:
@@ -487,9 +522,9 @@ class AlbumBackdropEngine:
             if start_dl[0]:
                 threading.Thread(target=self._download_mv_worker, args=start_dl, daemon=True).start()
 
-    def _build_vignette_mul(self):
+    def _build_vignette_mul(self, edge_level: int = 145):
         """Builds an RGB corner/edge darkening mask so outer ambient rim pops strongly."""
-        vig = Image.new("L", (self.SRC_W, self.SRC_H), 145)
+        vig = Image.new("L", (self.SRC_W, self.SRC_H), edge_level)
         ImageDraw.Draw(vig).rounded_rectangle([44, 32, self.SRC_W - 45, self.SRC_H - 33], radius=72, fill=255)
         vig = vig.filter(ImageFilter.GaussianBlur(radius=44))
         return Image.merge("RGB", (vig, vig, vig))
@@ -613,8 +648,8 @@ class AlbumBackdropEngine:
         c1 = _hex_to_rgb(colors[0] if colors else "#6366F1", (99, 102, 241))
         c2 = _hex_to_rgb(colors[1] if len(colors) > 1 else "#EC4899", (236, 72, 153))
 
-        # Oversized (800x450) aspect-filled album cover so we can smoothly pan & zoom in real time
-        cov_w, cov_h = 800, 450
+        # Oversized (1200x675) aspect-filled album cover so we can smoothly pan & zoom in real time
+        cov_w, cov_h = 1200, 675
         if thumb_img is not None:
             try:
                 src_rgb = thumb_img.convert("RGB")
@@ -632,48 +667,66 @@ class AlbumBackdropEngine:
                 cover = src_rgb.resize((cov_w, cov_h), Image.Resampling.LANCZOS)
                 if blur_radius > 0.08:
                     cover = cover.filter(ImageFilter.GaussianBlur(radius=blur_radius))
-                cover = ImageEnhance.Brightness(cover).enhance(max(0.18, min(1.0, darkness)))
+                cover_raw = cover
+                cover = ImageEnhance.Brightness(cover_raw).enhance(max(0.18, min(1.0, darkness)))
                 cover = ImageEnhance.Color(cover).enhance(1.16)
                 self._cover_src = cover
                 self._base_bg = cover.crop((80, 45, 80 + self.SRC_W, 45 + self.SRC_H))
-                # Sample two rich, album-matched colors directly from opposite quadrants of the cover
-                c1 = cover.getpixel((int(cov_w * 0.30), int(cov_h * 0.32)))
-                c2 = cover.getpixel((int(cov_w * 0.70), int(cov_h * 0.68)))
+                # Deep velvet-dimmed bokeh canvas for 2-Blob Aura so the 2 plasma blobs stand out vividly
+                blob_canvas = src_rgb.resize((self.SRC_W, self.SRC_H), Image.Resampling.BILINEAR).filter(
+                    ImageFilter.GaussianBlur(radius=max(14.0, blur_radius * 2.0))
+                )
+                blob_canvas = ImageEnhance.Brightness(blob_canvas).enhance(max(0.08, min(0.28, darkness * 0.42)))
+                self._blob_base = ImageEnhance.Color(blob_canvas).enhance(1.25)
+                # Sample rich album colors from diagonally opposite regions
+                c1 = cover_raw.getpixel((int(cov_w * 0.28), int(cov_h * 0.30)))
+                c2 = cover_raw.getpixel((int(cov_w * 0.72), int(cov_h * 0.70)))
             except Exception:
                 self._cover_src = None
                 self._base_bg = None
+                self._blob_base = None
         else:
             self._cover_src = None
             self._base_bg = None
+            self._blob_base = None
 
         if self._base_bg is None:
             self._base_bg = Image.new("RGB", (self.SRC_W, self.SRC_H), _tune_blob_rgb(c1, darkness * 0.25, 0.90))
+        if self._blob_base is None:
+            self._blob_base = Image.new("RGB", (self.SRC_W, self.SRC_H), _tune_blob_rgb(c1, darkness * 0.14, 0.95))
 
-        # Tune the 2 blobs to match the album cover's palette, sized so they stay cleanly apart
-        blob_lum = max(0.24, min(1.0, darkness * 1.05))
-        rgb1 = _tune_blob_rgb(c1, blob_lum, 1.18)
-        rgb2 = _tune_blob_rgb(c2, blob_lum * 0.95, 1.20)
-        self._blob_1 = _make_radial_blob(308, 272, rgb1, power=2.05)
-        self._blob_2 = _make_radial_blob(300, 300, rgb2, power=2.10)
+        # Guarantee crisp two-tone chromatic separation between Blob 1 & Blob 2
+        if sum(abs(c1[i] - c2[i]) for i in range(3)) < 80:
+            import colorsys
+            h1, s1, v1 = colorsys.rgb_to_hsv(c1[0] / 255.0, c1[1] / 255.0, c1[2] / 255.0)
+            r2, g2, b2 = colorsys.hsv_to_rgb((h1 + 0.36) % 1.0, max(0.75, s1), max(0.72, v1))
+            c2 = (int(r2 * 255), int(g2 * 255), int(b2 * 255))
+
+        # Large luminous saturated nebula blobs that visibly dominate the 2-Blob Aura backdrop
+        blob_lum = max(0.52, min(1.0, 0.38 + darkness * 1.15))
+        rgb1 = _tune_blob_rgb(c1, blob_lum, 1.52)
+        rgb2 = _tune_blob_rgb(c2, blob_lum * 0.96, 1.54)
+        self._blob_1 = _make_radial_blob(388, 336, rgb1, power=1.58)
+        self._blob_2 = _make_radial_blob(372, 372, rgb2, power=1.62)
         # Subtle edge light-leak sprite for Video Reel mode
         leak_rgb = _tune_blob_rgb(c1, max(0.14, min(0.42, darkness * 0.48)), 1.25)
         self._reel_leak = _make_radial_blob(420, 280, leak_rgb, power=2.3)
 
         # Realistic Spinning Vinyl LP disc with grooved concentric rings & circular album center label
-        v_sz = 312
+        v_sz = 468
         vinyl = Image.new("RGBA", (v_sz, v_sz), (0, 0, 0, 0))
         vd = ImageDraw.Draw(vinyl)
         vc = v_sz // 2
-        outer_r = 148
+        outer_r = 222
         # Soft drop shadow halo + deep vinyl body
-        vd.ellipse([vc - outer_r - 4, vc - outer_r - 2, vc + outer_r + 4, vc + outer_r + 6], fill=(0, 0, 0, 125))
-        vd.ellipse([vc - outer_r, vc - outer_r, vc + outer_r, vc + outer_r], fill=(14, 15, 20, 255), outline=(65, 70, 86, 220), width=2)
-        for rg in range(62, outer_r - 6, 4):
-            g_col = (28, 30, 38, 210) if (rg % 8 == 0) else (20, 21, 28, 175)
+        vd.ellipse([vc - outer_r - 6, vc - outer_r - 3, vc + outer_r + 6, vc + outer_r + 9], fill=(0, 0, 0, 125))
+        vd.ellipse([vc - outer_r, vc - outer_r, vc + outer_r, vc + outer_r], fill=(14, 15, 20, 255), outline=(65, 70, 86, 220), width=3)
+        for rg in range(92, outer_r - 8, 5):
+            g_col = (28, 30, 38, 210) if (rg % 10 == 0) else (20, 21, 28, 175)
             vd.ellipse([vc - rg, vc - rg, vc + rg, vc + rg], outline=g_col, width=1)
         # Accent rim lead-in groove & center album art label
-        vd.ellipse([vc - 58, vc - 58, vc + 58, vc + 58], fill=(22, 24, 30, 255), outline=(*rgb1, 210), width=2)
-        lbl_sz = 108
+        vd.ellipse([vc - 87, vc - 87, vc + 87, vc + 87], fill=(22, 24, 30, 255), outline=(*rgb1, 210), width=3)
+        lbl_sz = 162
         if thumb_img is not None:
             try:
                 sq_src = thumb_img.convert("RGB")
@@ -690,8 +743,8 @@ class AlbumBackdropEngine:
         vinyl.paste(lbl, (vc - lbl_sz // 2, vc - lbl_sz // 2), lbl_mask)
         vd = ImageDraw.Draw(vinyl)
         # Center silver spindle ring & hole
-        vd.ellipse([vc - 11, vc - 11, vc + 11, vc + 11], fill=(225, 232, 244, 240), outline=(24, 26, 34, 255), width=2)
-        vd.ellipse([vc - 5, vc - 5, vc + 5, vc + 5], fill=(8, 9, 14, 255))
+        vd.ellipse([vc - 16, vc - 16, vc + 16, vc + 16], fill=(225, 232, 244, 240), outline=(24, 26, 34, 255), width=3)
+        vd.ellipse([vc - 7, vc - 7, vc + 7, vc + 7], fill=(8, 9, 14, 255))
         self._vinyl_disc = vinyl
 
     def _create_windows(self, monitors, mode_str):
@@ -749,6 +802,15 @@ class AlbumBackdropEngine:
                 pass
         self._hwnds = []
 
+    def _process_mv_frame(self, mv_raw, bloom: float, darkness: float, blur_r: float):
+        fr = mv_raw
+        if blur_r > 3.5:
+            fr = fr.filter(ImageFilter.GaussianBlur(radius=min(3.5, (blur_r - 3.5) * 0.42)))
+        lum = max(0.62, min(1.0, 0.48 + darkness * 0.60 + bloom * 0.10))
+        fr = ImageEnhance.Brightness(fr).enhance(lum)
+        fr = ImageEnhance.Color(fr).enhance(1.16)
+        return ImageChops.multiply(fr, self._mv_vig_mul)
+
     def _render_anim_frame(self, t_anim: float, peak: float = 0.0, bloom: float = 0.0, style: str = "2-Blob Aura", darkness: float = 0.34, blur_r: float = 7.5):
         """Composites 2 fluid blobs, Spotify-style Video Reel, or live Music Video behind lyrics."""
         if style == "Music Video":
@@ -761,13 +823,7 @@ class AlbumBackdropEngine:
                             self._mv_frame = fr
                     mv_raw = self._mv_frame
             if mv_raw is not None:
-                fr = mv_raw
-                if blur_r > 3.5:
-                    fr = fr.filter(ImageFilter.GaussianBlur(radius=min(3.5, (blur_r - 3.5) * 0.42)))
-                lum = max(0.24, min(0.95, darkness * 1.15 + bloom * 0.08))
-                fr = ImageEnhance.Brightness(fr).enhance(lum)
-                fr = ImageEnhance.Color(fr).enhance(1.12)
-                return ImageChops.multiply(fr, self._vig_mul)
+                return self._process_mv_frame(mv_raw, bloom, darkness, blur_r)
 
         if self._base_bg is None:
             return None
@@ -784,7 +840,7 @@ class AlbumBackdropEngine:
                 scene = ImageChops.screen(scene, self._tmp_a)
             if self._vinyl_disc is not None:
                 deg = -math.degrees(self._vinyl_angle) % 360.0
-                rot_disc = self._vinyl_disc.rotate(deg, resample=Image.Resampling.BILINEAR)
+                rot_disc = self._vinyl_disc.rotate(deg, resample=Image.Resampling.BICUBIC)
                 rgba_sc = scene.convert("RGBA")
                 vx0 = (self.SRC_W - rot_disc.width) // 2
                 vy0 = (self.SRC_H - rot_disc.height) // 2
@@ -793,10 +849,10 @@ class AlbumBackdropEngine:
                     rgba_sc.alpha_composite(self._vinyl_sheen, (vx0, vy0))
                 # Articulated sleek turntable tonearm pivoting onto the groove on play & lifting off on pause
                 td = ImageDraw.Draw(rgba_sc)
-                piv_x = vx0 + rot_disc.width - 14
-                piv_y = vy0 + 22
+                piv_x = vx0 + rot_disc.width - 20
+                piv_y = vy0 + 32
                 arm_ang = math.radians(118.0 + 18.0 * self._tonearm_u)
-                len_arm = 112.0
+                len_arm = 168.0
                 hx = int(piv_x + math.cos(arm_ang) * len_arm)
                 hy = int(piv_y + math.sin(arm_ang) * len_arm)
                 td.ellipse([piv_x - 12, piv_y - 12, piv_x + 12, piv_y + 12], fill=(42, 46, 58, 240), outline=(215, 222, 238, 190), width=2)
@@ -854,23 +910,24 @@ class AlbumBackdropEngine:
         if self._blob_1 is None or self._blob_2 is None:
             return ImageChops.multiply(base, self._vig_mul)
 
-        # Slight breathing zoom on beat bloom (clamped so blobs never grow enough to touch)
-        scale1 = 0.94 + 0.08 * math.sin(t_anim * 0.48) + min(0.08, bloom * 0.08)
-        scale2 = 0.94 + 0.08 * math.cos(t_anim * 0.42 + 1.1) + min(0.08, bloom * 0.08)
+        # 2-Blob Aura renders twin glowing plasma globes over deep velvet bokeh (distinct from full-cover Video Reel)
+        blob_bg = self._blob_base if self._blob_base is not None else base
+        scale1 = 0.96 + 0.12 * math.sin(t_anim * 0.55) + min(0.14, bloom * 0.14)
+        scale2 = 0.96 + 0.12 * math.cos(t_anim * 0.47 + 1.1) + min(0.14, bloom * 0.14)
 
-        b1_w = max(180, int(self._blob_1.width * scale1))
-        b1_h = max(168, int(self._blob_1.height * scale1))
-        b2_w = max(180, int(self._blob_2.width * scale2))
-        b2_h = max(168, int(self._blob_2.height * scale2))
+        b1_w = max(220, int(self._blob_1.width * scale1))
+        b1_h = max(200, int(self._blob_1.height * scale1))
+        b2_w = max(220, int(self._blob_2.width * scale2))
+        b2_h = max(200, int(self._blob_2.height * scale2))
 
         b1 = self._blob_1.resize((b1_w, b1_h), Image.Resampling.BILINEAR)
         b2 = self._blob_2.resize((b2_w, b2_h), Image.Resampling.BILINEAR)
 
-        # Opposing separated orbits (left-side vs right-side) so the 2 blobs never touch or overlap
-        cx1 = int(self.SRC_W * (0.19 + 0.05 * math.sin(t_anim * 0.34)))
-        cy1 = int(self.SRC_H * (0.36 + 0.22 * math.cos(t_anim * 0.27)))
-        cx2 = int(self.SRC_W * (0.81 - 0.05 * math.sin(t_anim * 0.34)))
-        cy2 = int(self.SRC_H * (0.64 - 0.22 * math.cos(t_anim * 0.27)))
+        # Sweeping figure-8 opposing paths so the 2 plasma globes command the dark stage
+        cx1 = int(self.SRC_W * (0.24 + 0.14 * math.sin(t_anim * 0.42)))
+        cy1 = int(self.SRC_H * (0.38 + 0.24 * math.cos(t_anim * 0.31)))
+        cx2 = int(self.SRC_W * (0.76 - 0.14 * math.sin(t_anim * 0.42)))
+        cy2 = int(self.SRC_H * (0.62 - 0.24 * math.cos(t_anim * 0.31)))
 
         self._tmp_a.paste((0, 0, 0), (0, 0, self.SRC_W, self.SRC_H))
         self._tmp_a.paste(b1, (cx1 - b1_w // 2, cy1 - b1_h // 2))
@@ -878,7 +935,7 @@ class AlbumBackdropEngine:
         self._tmp_b.paste((0, 0, 0), (0, 0, self.SRC_W, self.SRC_H))
         self._tmp_b.paste(b2, (cx2 - b2_w // 2, cy2 - b2_h // 2))
 
-        scene = ImageChops.screen(base, self._tmp_a)
+        scene = ImageChops.screen(blob_bg, self._tmp_a)
         scene = ImageChops.screen(scene, self._tmp_b)
         return ImageChops.multiply(scene, self._vig_mul)
 
@@ -1015,13 +1072,7 @@ class AlbumBackdropEngine:
                     if not mv_step_ok and has_dec and self._mv_frame is not None:
                         with self._mv_frame_lock:
                             mv_raw = self._mv_frame
-                        fr = mv_raw
-                        if blur_r > 3.5:
-                            fr = fr.filter(ImageFilter.GaussianBlur(radius=min(3.5, (blur_r - 3.5) * 0.42)))
-                        lum = max(0.24, min(0.95, darkness * 1.15 + bloom * 0.08))
-                        fr = ImageEnhance.Brightness(fr).enhance(lum)
-                        fr = ImageEnhance.Color(fr).enhance(1.12)
-                        frame_rgb = ImageChops.multiply(fr, self._vig_mul)
+                        frame_rgb = self._process_mv_frame(mv_raw, bloom, darkness, blur_r)
                     else:
                         frame_rgb = (self._render_anim_frame(anim_t, peak, bloom, style_str, darkness, blur_r) or dark_bg) if has_media else dark_bg
                 else:

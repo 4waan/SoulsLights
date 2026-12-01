@@ -200,8 +200,8 @@ class MobileCompanionServer:
                 l_status = eng.lyrics_status
                 accent_rgb = eng.accent_color
                 sec_rgb = eng.secondary_color
+                text_rgb = getattr(eng, "text_color", (255, 255, 255))
                 style = eng.style
-                fisheye_effect = getattr(eng, "fisheye_effect", "Auto Mix")
                 script_mode = eng.script_mode
                 font_scale = eng.font_scale
                 offset_sec = eng.offset_sec
@@ -213,8 +213,9 @@ class MobileCompanionServer:
             l_status = "Idle"
             accent_rgb = (236, 72, 153)
             sec_rgb = (99, 102, 241)
+            thx = lyr.get("custom_text_color", "#FFFFFF").lstrip("#")
+            text_rgb = tuple(int(thx[k:k+2], 16) for k in (0, 2, 4)) if len(thx) == 6 else (255, 255, 255)
             style = lyr.get("style", "Fisheye Visual")
-            fisheye_effect = lyr.get("fisheye_effect", "Auto Mix")
             script_mode = lyr.get("script_mode", "Auto")
             font_scale = float(lyr.get("font_scale", 1.0))
             offset_sec = float(lyr.get("sync_offset_ms", 0)) / 1000.0
@@ -242,8 +243,8 @@ class MobileCompanionServer:
             "colors": colors,
             "accent": f"#{accent_rgb[0]:02X}{accent_rgb[1]:02X}{accent_rgb[2]:02X}",
             "secondary": f"#{sec_rgb[0]:02X}{sec_rgb[1]:02X}{sec_rgb[2]:02X}",
+            "text_color": f"#{text_rgb[0]:02X}{text_rgb[1]:02X}{text_rgb[2]:02X}",
             "lyrics_style": style,
-            "fisheye_effect": fisheye_effect,
             "duet_split": bool(duet_split),
             "chorus_boost": bool(chorus_boost),
             "chorus_energy": chorus_energy,
@@ -284,11 +285,6 @@ class MobileCompanionServer:
             self.cfg_mgr.save_config()
             if self.engine:
                 self.engine.lyrics_engine.set_style(val)
-        elif act == "set_fisheye_effect" and isinstance(val, str) and val:
-            self.cfg_mgr.config["lyrics"]["fisheye_effect"] = val
-            self.cfg_mgr.save_config()
-            if self.engine and hasattr(self.engine.lyrics_engine, "set_fisheye_effect"):
-                self.engine.lyrics_engine.set_fisheye_effect(val)
         elif act == "set_script_mode" and val in ("Auto", "Native", "Romanized"):
             self.cfg_mgr.config["lyrics"]["script_mode"] = val
             self.cfg_mgr.save_config()
@@ -334,11 +330,20 @@ class MobileCompanionServer:
             self.cfg_mgr.save_config()
             if self.engine:
                 self.engine.lyrics_engine.set_offset_ms(0)
-        elif act == "set_flow_mode" and val in ("Water Drop", "Liquid Flow", "Aurora Wave", "Neon Prism", "Beat Pulse", "Breathing", "Static"):
+        elif act == "set_flow_mode" and val in ("Water Drop", "Liquid Flow", "Neon Prism", "Beat Pulse", "Breathing"):
             self.cfg_mgr.config["ambient"]["animation_mode"] = val
             self.cfg_mgr.save_config()
             if self.engine:
                 self.engine.ambient_engine.set_animation_mode(val)
+        elif act == "set_text_color" and isinstance(val, str):
+            hx = val.strip()
+            if not hx.startswith("#"):
+                hx = "#" + hx
+            if len(hx) == 7:
+                self.cfg_mgr.config["lyrics"]["custom_text_color"] = hx.upper()
+                self.cfg_mgr.save_config()
+                if self.engine and hasattr(self.engine.lyrics_engine, "set_text_color"):
+                    self.engine.lyrics_engine.set_text_color(hx)
         elif act == "set_glow_intensity" and val is not None:
             gi = max(0.2, min(3.0, round(float(val), 2)))
             self.cfg_mgr.config["ambient"]["glow_intensity"] = gi
@@ -355,6 +360,8 @@ class MobileCompanionServer:
             self.cfg_mgr.save_config()
             if self.engine:
                 self.engine.backdrop_engine.set_backdrop_style(val)
+            if val == "Music Video" and self.media_mon and hasattr(self.media_mon, "refresh_music_video"):
+                self.media_mon.refresh_music_video()
         elif act == "toggle_duet_split":
             cur = bool(self.cfg_mgr.config["lyrics"].get("duet_split", True))
             self.cfg_mgr.config["lyrics"]["duet_split"] = not cur

@@ -136,7 +136,7 @@ class AmbientGlowEngine:
         self.glow_intensity = 1.2          # 0.0 .. 3.0
         self.thickness_mode = "normal"     # subtle, normal, thick, immersive
         self.gradient_mode = "Multi Colors"# Multi Colors (or legacy 2 Colors), 1 Color
-        self.animation_mode = "Liquid Flow"# Liquid Flow, Beat Pulse, Breathing, Static
+        self.animation_mode = "Water Drop"  # Water Drop, Liquid Flow, Neon Prism, Beat Pulse, Breathing
         self.override_album_color = False
         self.color_balance = 0.5           # 0.15 .. 0.85
         self.target_displays = "All Displays"
@@ -159,7 +159,8 @@ class AmbientGlowEngine:
             self.glow_intensity = float(a.get("glow_intensity", 1.2))
             self.thickness_mode = str(a.get("thickness", "normal")).lower()
             self.gradient_mode = str(a.get("gradient_mode", "2 Colors"))
-            self.animation_mode = str(a.get("animation_mode", "Water Drop"))
+            am = str(a.get("animation_mode", "Water Drop"))
+            self.animation_mode = "Water Drop" if am in ("Aurora Wave", "Static") else am
             self.override_album_color = bool(a.get("override_album_color", False))
             self.custom_c1 = hex_to_rgb(a.get("color_1", "#6366F1"))
             self.custom_c2 = hex_to_rgb(a.get("color_2", "#EC4899"))
@@ -247,7 +248,8 @@ class AmbientGlowEngine:
 
     def set_animation_mode(self, mode_str: str):
         with self._lock:
-            self.animation_mode = str(mode_str)
+            m = str(mode_str)
+            self.animation_mode = "Water Drop" if m in ("Aurora Wave", "Static") else m
             self._dirty_pixels = True
 
     def set_balance(self, bal: float):
@@ -408,8 +410,6 @@ class AmbientGlowEngine:
         wobble_amp = 0.0
         if anim_mode == "Liquid Flow":
             wobble_amp = 0.22 + bloom * 0.22
-        elif anim_mode == "Aurora Wave":
-            wobble_amp = 0.26 + bloom * 0.24
         elif anim_mode == "Beat Pulse":
             wobble_amp = 0.14 + bloom * 0.30
 
@@ -420,7 +420,6 @@ class AmbientGlowEngine:
         lut_b = [0] * 256
         is_drop = (anim_mode == "Water Drop")
         is_prism = (anim_mode == "Neon Prism")
-        is_aurora = (anim_mode == "Aurora Wave")
         use_spatial = is_drop or is_prism
         drop_lut = [255] * 256 if use_spatial else None
         two_pi = 2.0 * math.pi
@@ -488,9 +487,6 @@ class AmbientGlowEngine:
                 if anim_mode == "Liquid Flow":
                     ang_w = ang + 0.30 * math.sin(2.0 * ang - anim_time * 1.25)
                     flow_ang = (ang_w - phase_rad) % two_pi
-                elif is_aurora:
-                    ang_w = ang + 0.42 * math.sin(2.0 * ang + anim_time * 0.95) * math.cos(ang - anim_time * 0.65)
-                    flow_ang = (ang_w - phase_rad * 0.85) % two_pi
                 else:
                     flow_ang = (ang - phase_rad) % two_pi
 
@@ -511,18 +507,11 @@ class AmbientGlowEngine:
 
                 energy_mul = 1.0
                 if wobble_amp > 0.0:
-                    if is_aurora:
-                        w_wave = (
-                            0.52 * math.sin(2.0 * ang + anim_time * 1.35)
-                            + 0.34 * math.cos(5.0 * ang - anim_time * 2.05)
-                            + 0.14 * math.sin(8.0 * ang + anim_time * 2.8)
-                        )
-                    else:
-                        w_wave = (
-                            0.55 * math.sin(3.0 * ang + anim_time * 2.3)
-                            + 0.30 * math.sin(6.0 * ang - anim_time * 1.7)
-                            + 0.15 * math.sin(9.0 * ang + anim_time * 3.1)
-                        )
+                    w_wave = (
+                        0.55 * math.sin(3.0 * ang + anim_time * 2.3)
+                        + 0.30 * math.sin(6.0 * ang - anim_time * 1.7)
+                        + 0.15 * math.sin(9.0 * ang + anim_time * 3.1)
+                    )
                     energy_mul = max(0.76, min(1.42, 1.0 + wobble_amp * w_wave))
 
             r = ca[0] * (1.0 - mix_u) + cb[0] * mix_u
@@ -813,7 +802,7 @@ class AmbientGlowEngine:
             self.curr_c1 = new_pal[0]
             self.curr_c2 = new_pal[1] if len(new_pal) > 1 else new_pal[0]
 
-            animated = anim_mode in ("Liquid Flow", "Beat Pulse", "Water Drop", "Aurora Wave", "Neon Prism")
+            animated = anim_mode in ("Liquid Flow", "Beat Pulse", "Water Drop", "Neon Prism")
             if anim_mode == "Water Drop":
                 if audio_on or e_boost > 0.05:
                     speed = 0.58 + peak * 0.42 + (bloom ** 0.85) * 3.55 + e_boost * 0.85
@@ -822,9 +811,6 @@ class AmbientGlowEngine:
                 phase_rad = (phase_rad + dt * speed) % (2.0 * math.pi)
             elif anim_mode == "Neon Prism":
                 speed = 1.45 + peak * 0.85 + (bloom ** 0.78) * 4.2 + e_boost * 1.1
-                phase_rad = (phase_rad + dt * speed) % (2.0 * math.pi)
-            elif anim_mode == "Aurora Wave":
-                speed = 0.65 + bloom * 1.65 + peak * 0.45 + e_boost * 0.75
                 phase_rad = (phase_rad + dt * speed) % (2.0 * math.pi)
             elif anim_mode == "Liquid Flow":
                 speed = 1.15 + bloom * 2.5 + peak * 0.65 + e_boost * 0.9
@@ -848,8 +834,6 @@ class AmbientGlowEngine:
                     surge_mix = min(1.0, 0.18 + p_val * 0.22 + (b_val ** 0.72) * 0.84) if (audio_on or e_boost > 0.05) else (0.24 + 0.14 * math.sin(anim_time * 2.0))
                 elif anim_mode == "Neon Prism":
                     surge_mix = min(1.0, 0.30 + p_val * 0.28 + (b_val ** 0.68) * 0.82) if (audio_on or e_boost > 0.05) else (0.42 + 0.24 * math.sin(anim_time * 2.8))
-                elif anim_mode == "Aurora Wave":
-                    surge_mix = min(1.0, 0.26 + 0.22 * math.sin(anim_time * 1.35) + b_val * 0.78 + p_val * 0.25)
                 elif anim_mode == "Beat Pulse":
                     surge_mix = min(1.0, (b_val ** 0.65) * 0.94 + p_val * 0.35) if (audio_on or e_boost > 0.05) else (0.5 + 0.5 * math.sin(anim_time * 3.0)) ** 4
                 elif anim_mode == "Breathing":
@@ -881,14 +865,10 @@ class AmbientGlowEngine:
                         st["surf"].upload_rgb_alpha(rgb_s, mask_s)
 
             base_alpha = min(255, int(222 + min(1.0, (glow_val + e_boost * 0.45) / 2.5) * 33))
-            if anim_mode == "Static":
-                mod = 1.0
-            elif anim_mode == "Water Drop":
+            if anim_mode == "Water Drop":
                 mod = min(1.0, 0.50 + peak * 0.20 + (bloom ** 0.68) * 0.50) if audio_on else (0.76 + 0.24 * (0.5 + 0.5 * math.sin(anim_time * 2.2)))
             elif anim_mode == "Neon Prism":
                 mod = min(1.0, 0.64 + peak * 0.22 + (bloom ** 0.64) * 0.48) if audio_on else (0.82 + 0.18 * (0.5 + 0.5 * math.sin(anim_time * 2.8)))
-            elif anim_mode == "Aurora Wave":
-                mod = min(1.0, 0.78 + 0.14 * math.sin(anim_time * 1.3) + (bloom * 0.34 + peak * 0.14 if audio_on else 0.0))
             elif anim_mode == "Breathing":
                 mod = 0.70 + 0.30 * (0.5 + 0.5 * math.sin(anim_time * 1.8))
             elif anim_mode == "Beat Pulse":
@@ -906,16 +886,12 @@ class AmbientGlowEngine:
                     st["surf"].present(target_w, st["x"], st["y"], master_alpha=final_alpha)
 
             now_end = time.perf_counter()
-            if anim_mode == "Static" and not audio_on:
-                time.sleep(0.04)
-                next_frame = time.perf_counter() + target_dt
+            rem_sleep = next_frame - now_end
+            if rem_sleep > 0.001:
+                time.sleep(rem_sleep)
+                next_frame += target_dt
             else:
-                rem_sleep = next_frame - now_end
-                if rem_sleep > 0.001:
-                    time.sleep(rem_sleep)
-                    next_frame += target_dt
-                else:
-                    next_frame = now_end + target_dt
+                next_frame = now_end + target_dt
 
         self._destroy_overlays(overlays)
         audio.dispose()

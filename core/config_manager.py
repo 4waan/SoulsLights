@@ -17,7 +17,7 @@ DEFAULT_CONFIG = {
         "glow_intensity": 1.35,          # 0.0 to 3.0
         "thickness": "normal",           # subtle, normal, thick, immersive
         "gradient_mode": "Multi Colors", # Multi Colors (2+), 1 Color
-        "animation_mode": "Water Drop",  # Water Drop, Liquid Flow, Aurora Wave, Neon Prism, Beat Pulse, Breathing, Static
+        "animation_mode": "Water Drop",  # Water Drop, Liquid Flow, Neon Prism, Beat Pulse, Breathing
         "override_album_color": False,   # True = fixed custom colors, False = album art sync
         "color_1": "#6366F1",
         "color_2": "#EC4899",
@@ -36,7 +36,6 @@ DEFAULT_CONFIG = {
     # Synced Lyrics Overlay Engine (Verci)
     "lyrics": {
         "style": "Fisheye Visual",
-        "fisheye_effect": "Auto Mix",        # Auto Mix, Prism Split, Vortex Spin, Elastic Dome, Hyperwave, Shockwave, 3D Vault
         "auto_sync_colors": True,
         "duet_split": True,
         "custom_accent_color": "#EC4899",
@@ -181,6 +180,8 @@ class ConfigManager:
                     amb["custom_colors"] = [amb.get("color_1", "#6366F1"), amb.get("color_2", "#EC4899")]
                 if amb.get("gradient_mode") == "2 Colors":
                     amb["gradient_mode"] = "Multi Colors"
+                if amb.get("animation_mode") in ("Aurora Wave", "Static"):
+                    amb["animation_mode"] = "Water Drop"
             except Exception as e:
                 print(f"[ConfigManager] Error reading config: {e}")
         return config

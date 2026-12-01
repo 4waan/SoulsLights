@@ -264,6 +264,12 @@ def _get_draggable_view_class():
             if not owner or not win or owner.click_through:
                 return
             try:
+                if owner.on_click is not None:
+                    pt = self.convertPoint_fromView_(event.locationInWindow(), None)
+                    lx = int(round(float(pt.x)))
+                    ly = int(round(owner.h - float(pt.y)))
+                    if owner.on_click(lx, ly):
+                        return
                 win.performWindowDragWithEvent_(event)
                 owner._notify_moved()
             except Exception:
@@ -305,14 +311,16 @@ class MacOverlayWindow:
         role: str = "lyrics",
         click_through: bool = True,
         on_move=None,
+        on_click=None,
     ):
         self.x = int(x)
         self.y = int(y)
         self.w = max(1, int(w))
         self.h = max(1, int(h))
-        self.role = role  # "lyrics", "glow", "cinema", "desktop"
+        self.role = role  # "lyrics", "glow", "cinema", "desktop", "desktop_lyrics"
         self.click_through = bool(click_through)
         self.on_move = on_move
+        self.on_click = on_click
         self.visible = False
 
         self._nswindow = None

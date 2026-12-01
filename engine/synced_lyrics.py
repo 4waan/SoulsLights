@@ -335,9 +335,9 @@ WORD_VISUALS = {
     # Explicit / Profanity / Rap & Pop Slang (English + Hindi/Malayalam/Tamil)
     "fuck": "🤬", "fucked": "💥", "fucker": "🤬", "fucking": "🤬", "motherfucker": "🤬", "mf": "🤬",
     "shit": "💩", "shitty": "💩", "bullshit": "💩", "bs": "💩", "crap": "💩",
-    "bitch": "😈", "bitches": "😈", "bastard": "😡", "ass": "🍑", "asshole": "🤬", "arse": "🍑",
+    "bitch": "🐶", "bitches": "🐶", "bastard": "😡", "ass": "🍑", "asshole": "🤬", "arse": "🍑",
     "damn": "💢", "dammit": "💢", "goddamn": "💢", "hell": "🔥", "wtf": "🤯", "stfu": "🤐",
-    "dick": "🍆", "cock": "🍆", "pussy": "🍒", "sex": "❤️‍🔥", "sexy": "🔥", "horny": "🥵",
+    "dick": "🍆", "cock": "🍆", "pussy": "🐱", "pusssy": "🐱", "sex": "❤️‍🔥", "sexy": "🔥", "horny": "🥵",
     "hoe": "💋", "hoes": "💋", "whore": "💄", "slut": "💋", "baddie": "💅", "freak": "😈",
     "piss": "💢", "pissed": "😡", "suck": "👎", "sucks": "👎", "idiot": "🤡", "stupid": "🤡", "dumb": "🤡",
     "psycho": "😵‍💫", "savage": "🐺", "badass": "🕶️", "kill": "🔪", "murder": "🩸", "dead": "💀",
@@ -354,8 +354,8 @@ WORD_VISUALS = {
 
 _CENSORED_BAD_WORDS = {
     "fck": "🤬", "fuk": "🤬", "fuq": "🤬", "fking": "🤬", "fkin": "🤬", "fk": "🤬", "mf": "🤬",
-    "sht": "💩", "shyt": "💩", "btch": "😈", "bch": "😈", "dmn": "💢", "azz": "🍑",
-    "dck": "🍆", "cck": "🍆", "pssy": "🍒", "sx": "❤️‍🔥", "a$$": "🍑", "b!tch": "😈", "f**k": "🤬",
+    "sht": "💩", "shyt": "💩", "btch": "🐶", "bch": "🐶", "dmn": "💢", "azz": "🍑",
+    "dck": "🍆", "cck": "🍆", "pssy": "🐱", "sx": "❤️‍🔥", "a$$": "🍑", "b!tch": "🐶", "f**k": "🤬",
 }
 
 FONT_MAP = {
@@ -394,7 +394,9 @@ def _word_icon(word: str):
         if re.fullmatch(r"s[^a-z]*t\w*", low) and len(low) >= 4:
             return "💩"
         if re.fullmatch(r"b[^a-z]*t?ch\w*", low):
-            return "😈"
+            return "🐶"
+        if re.fullmatch(r"p[^a-z]*u*s+y\w*", low):
+            return "🐱"
         if re.fullmatch(r"a[^a-z]{2,}", low):
             return "🍑"
     bare_ascii = re.sub(r"[^a-z]", "", low)
@@ -1209,19 +1211,29 @@ class LyricsFetcher:
                         a_ov = (a_hits * 22) if a_hits > 0 else -75
                     else:
                         a_ov = 0
-                    dur_diff = abs(float(item.get("duration") or 0) - duration) if duration > 10 and item.get("duration") else 0
-                    dur_bonus = max(-35, 16 - int(dur_diff))
+                    dur_diff = abs(float(item.get("duration") or 0) - duration) if duration > 10 and item.get("duration") else 0.0
+                    if duration > 10 and item.get("duration"):
+                        if dur_diff <= 2.5:
+                            dur_bonus = 48
+                        elif dur_diff <= 5.0:
+                            dur_bonus = 18
+                        elif dur_diff <= 8.0:
+                            dur_bonus = -15
+                        else:
+                            dur_bonus = -int(dur_diff * 4.5)
+                    else:
+                        dur_bonus = 0
                     karaoke_pen = -45 if ("karaoke" in item.get("artistName", "").lower() and "karaoke" not in clean_a.lower()) else 0
 
                     sc_type = _detect_lyric_script(lrc_raw[:900])
                     sc_bonus = 0
                     if script_mode == "Native":
-                        sc_bonus = 140 if sc_type in ("malayalam", "hindi", "tamil") else (-40 if sc_type == "roman" else 20)
+                        sc_bonus = 90 if sc_type in ("malayalam", "hindi", "tamil") else (-40 if sc_type == "roman" else 15)
                     elif script_mode == "Romanized":
-                        sc_bonus = 110 if sc_type == "roman" else 0
-                    else:  # Auto: mild preference for native synced lyrics when matching song nicely
+                        sc_bonus = 80 if sc_type == "roman" else 0
+                    else:  # Auto: mild preference for native synced lyrics when duration also matches
                         if sc_type in ("malayalam", "hindi", "tamil"):
-                            sc_bonus = 35
+                            sc_bonus = 25
                     return has_sync + t_ov + a_ov + dur_bonus + karaoke_pen + sc_bonus
 
                 top = sorted(results, key=_score, reverse=True)[0]
@@ -1229,7 +1241,8 @@ class LyricsFetcher:
                 if sc_top > best_overall_score and (top.get("syncedLyrics") or top.get("plainLyrics")):
                     best_overall_score = sc_top
                     best_overall = top
-                if best_overall is not None and best_overall.get("syncedLyrics") and best_overall_score >= 120:
+                top_dur_ok = (duration <= 10 or not top.get("duration") or abs(float(top.get("duration") or 0) - duration) <= 3.5)
+                if best_overall is not None and best_overall.get("syncedLyrics") and best_overall_score >= 150 and top_dur_ok:
                     break
             except Exception as e:
                 self._log(f"LRCLIB search parse error: {e}")
@@ -1608,7 +1621,6 @@ class SyncedLyricsOverlay:
 
         # Settings
         self.style = "Fisheye Visual"
-        self.fisheye_effect = "Auto Mix"
         self.auto_sync_colors = True
         self.duet_split = True
         self.chorus_boost = True
@@ -1660,7 +1672,6 @@ class SyncedLyricsOverlay:
         with self._lock:
             st = v.get("style", "Fisheye Visual")
             self.style = "Fisheye Visual" if st == "Neon Noir" else st
-            self.fisheye_effect = str(v.get("fisheye_effect", "Auto Mix"))
             self.auto_sync_colors = bool(v.get("auto_sync_colors", True))
             self.duet_split = bool(v.get("duet_split", True))
             self.chorus_boost = bool(a.get("chorus_boost", True))
@@ -1725,11 +1736,6 @@ class SyncedLyricsOverlay:
             self.style = style_name
             self._dirty_style = True
 
-    def set_fisheye_effect(self, effect_name: str):
-        with self._lock:
-            self.fisheye_effect = str(effect_name or "Auto Mix")
-            self._dirty_style = True
-
     def set_font(self, font_name: str):
         with self._lock:
             self.font_name = font_name
@@ -1778,6 +1784,11 @@ class SyncedLyricsOverlay:
     def set_custom_accent(self, hex_color: str):
         with self._lock:
             self.custom_accent = _hex_to_rgb(hex_color)
+
+    def set_text_color(self, hex_color: str):
+        with self._lock:
+            self.text_color = _hex_to_rgb(hex_color, (255, 255, 255))
+            self._dirty_style = True
 
     def set_click_through(self, enable: bool):
         with self._lock:
@@ -1872,12 +1883,41 @@ class SyncedLyricsOverlay:
             if want_top != is_cur_top:
                 nxt_ex = (cur_ex | WS_EX_TOPMOST) if want_top else (cur_ex & ~WS_EX_TOPMOST)
                 user32.SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, nxt_ex)
-            z_anc = HWND_TOPMOST if want_top else HWND_BOTTOM
-            user32.SetWindowPos(self.hwnd, z_anc, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | (SWP_FRAMECHANGED if want_top != is_cur_top else 0))
-            if (not want_top) and self.backdrop_engine:
-                for bd_hwnd in list(getattr(self.backdrop_engine, "_hwnds", []) or []):
-                    if bd_hwnd:
-                        user32.SetWindowPos(bd_hwnd, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
+            if want_top:
+                if not is_cur_top:
+                    user32.SetWindowPos(
+                        self.hwnd, HWND_TOPMOST, 0, 0, 0, 0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                    )
+                return
+
+            bd_hwnds = [
+                h for h in list(getattr(self.backdrop_engine, "_hwnds", []) or []) if h
+            ] if self.backdrop_engine else []
+            if bd_hwnds:
+                # Place lyrics atomically right ABOVE the backdrop window (GW_HWNDPREV=3)
+                # so lyrics NEVER drop behind the opaque backdrop even for 1 microsecond.
+                bd0 = bd_hwnds[0]
+                above_bd = user32.GetWindow(bd0, 3)
+                if above_bd != self.hwnd:
+                    anchor = above_bd if above_bd else HWND_BOTTOM
+                    user32.SetWindowPos(
+                        self.hwnd, anchor, 0, 0, 0, 0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | (SWP_FRAMECHANGED if is_cur_top else 0),
+                    )
+                    if not above_bd:
+                        user32.SetWindowPos(
+                            bd0, self.hwnd, 0, 0, 0, 0,
+                            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                        )
+            else:
+                fg = user32.GetForegroundWindow()
+                if is_cur_top or getattr(self, "_last_z_fg", None) != fg:
+                    self._last_z_fg = fg
+                    user32.SetWindowPos(
+                        self.hwnd, HWND_BOTTOM, 0, 0, 0, 0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | (SWP_FRAMECHANGED if is_cur_top else 0),
+                    )
         except Exception:
             pass
 
@@ -2332,7 +2372,6 @@ class SyncedLyricsOverlay:
                     if self._dirty_font or not self._font_cache:
                         self._ensure_fonts()
                     style = self.style
-                    fe_eff = self.fisheye_effect
                     auto_sync = self.auto_sync_colors
                     tgt_acc = self._target_accent if auto_sync else self.custom_accent
                     tgt_sec = self._target_sec if auto_sync else self.custom_accent
@@ -2448,7 +2487,7 @@ class SyncedLyricsOverlay:
 
                 anim_tick = int(round(anim_t * 60.0)) if is_playing else (int(anim_t * 4) if not ct else 0)
                 sig = (
-                    style, fe_eff, idx, w_idx, g_idx, anim_tick, status, title,
+                    style, idx, w_idx, g_idx, anim_tick, status, title,
                     accent, sec, text_col, ct, dirty_style, len(lyrics_snap), l_status_snap,
                     round(self.energy_boost, 2), self.duet_split
                 )
@@ -2477,8 +2516,11 @@ class SyncedLyricsOverlay:
                             lyrics_snap, idx, w_idx, w_u_f, eff_pos, anim_t,
                             eff_acc, eff_sec, text_col, show_icons=(style == "Fisheye Visual")
                         )
-                        drect = (ox, oy, ox + warped.width, oy + warped.height)
-                        surf.upload_rect_rgba(warped, drect, prev_rect=self._prev_dirty_rect)
+                        a_w = warped.split()[3]
+                        warped_pm = Image.composite(warped.convert("RGB"), Image.new("RGB", warped.size, (0, 0, 0)), a_w)
+                        warped_pm.putalpha(a_w)
+                        drect = (ox, oy, ox + warped_pm.width, oy + warped_pm.height)
+                        surf.upload_rect_rgba(warped_pm, drect, prev_rect=self._prev_dirty_rect)
                         self._prev_dirty_rect = drect
                         surf.present(pres_target, win_x, win_y, master_alpha=255)
                     else:
@@ -2487,7 +2529,10 @@ class SyncedLyricsOverlay:
                             style, idx, w_idx, g_idx, eff_pos, anim_t,
                             status, title, artist, eff_acc, eff_sec, text_col, ct
                         )
-                        surf.upload_pil_rgba(frame)
+                        a_f = frame.split()[3]
+                        frame_pm = Image.composite(frame.convert("RGB"), Image.new("RGB", frame.size, (0, 0, 0)), a_f)
+                        frame_pm.putalpha(a_f)
+                        surf.upload_pil_rgba(frame_pm)
                         self._prev_dirty_rect = (0, 0, self.OVERLAY_W, self.OVERLAY_H)
                         surf.present(pres_target, win_x, win_y, master_alpha=255)
 
@@ -2905,8 +2950,7 @@ class SyncedLyricsOverlay:
                 f_use = f_txt
                 fe_use = f_emo
                 if active_pop and i == w_idx and w_idx >= 0:
-                    pop_u = _ease_out_back(min(1.0, w_u * 2.4))
-                    pop_k = (0.16 + 0.09 * e_boost) * pop_u
+                    pop_k = 0.14 + 0.05 * e_boost
                     f_use = self._get_font("bold", int(f_txt.size * (1.0 + pop_k))) or f_txt
                     fe_use = self._get_font("emoji", int(f_emo.size * (1.0 + pop_k))) if f_emo else None
                 w = wobj["word"]
@@ -2961,7 +3005,7 @@ class SyncedLyricsOverlay:
             self._stamp_text(canvas_img, draw, tx, ty, w, f_draw, col, shadow_alpha=215)
             cx += ww
             if iw and fe_use and canvas_img is not None:
-                ico_dy = int(-6 * math.sin(anim_t * 8.0)) if is_act else 0
+                ico_dy = int(-2 * math.sin(anim_t * 2.8)) if is_act else 0
                 patch = self._get_tinted_icon(ico, fe_use, w_acc, is_active=(w_idx >= 0 and i <= w_idx))
                 if patch is not None:
                     ey = int(wy - patch.height * 0.5) + ico_dy
@@ -3404,19 +3448,15 @@ class SyncedLyricsOverlay:
     def _render_fisheye(
         self, lyrics, idx, w_idx, w_u, eff_pos, anim_t, accent, sec, text_col, show_icons
     ):
-        """Premium Fisheye dome with selectable optical effects: Prism Split, Vortex Spin,
-        Elastic Dome, Hyperwave, Shockwave, 3D Vault, and Auto Mix."""
+        """Silky, flicker-free spherical barrel Fisheye lens with calm gentle swipe entrance."""
         W, H = self.OVERLAY_W, self.OVERLAY_H
-        # Larger dome for more breathing room (scales smoothly with large font_scale up to 2.8x)
         LW, LH = min(1080, W - 20), min(580, H - 16)
         s = self.font_scale
-        fe_pref = getattr(self, "fisheye_effect", "Auto Mix") or "Auto Mix"
 
         curr_line = lyrics[idx]
         next_text = lyrics[idx + 1]["text"] if idx + 1 < len(lyrics) else ""
         words = curr_line.get("words", [])
 
-        # Balanced 2–3 row chunking with generous vertical spread
         n_w = len(words)
         if n_w >= 8:
             c1 = (n_w + 2) // 3
@@ -3436,137 +3476,66 @@ class SyncedLyricsOverlay:
             track_seed = ((track_seed * 131) + ord(ch_s)) & 0xFFFFFFFF
         rng = random.Random((idx * 73856093) ^ track_seed ^ 0x4F1E)
 
-        preset_map = {
-            "Prism Split": "prism_split",
-            "Vortex Spin": "vortex_spin",
-            "Elastic Dome": "elastic_dome",
-            "Hyperwave": "hyperwave",
-            "Shockwave": "shockwave",
-            "3D Vault": "vault_flip",
-        }
-        if fe_pref in preset_map:
-            trans_mode = preset_map[fe_pref]
-        else:
-            trans_mode = rng.choice((
-                "swipe_left", "swipe_right", "swipe_up", "swipe_down",
-                "diagonal_left", "diagonal_right", "zoom_burst", "split_merge",
-                "vortex_spin", "vault_flip", "hyperwave", "prism_split",
-                "shockwave", "elastic_dome",
-            ))
+        trans_mode = rng.choice(("swipe_left", "swipe_right", "swipe_up", "swipe_down"))
+        warp_base_k = 0.56
+        tilt_prob = 0.25 + 0.01 * (track_seed % 20)
+        steady_tilt = (rng.choice((-1, 1)) * rng.uniform(3.2, 6.2)) if (rng.random() < tilt_prob) else 0.0
 
-        warp_base_k = 0.72 if trans_mode == "elastic_dome" else rng.choice((0.52, 0.60, 0.68))
-
-        # Per-song tilt affinity + per-line chance for sung phrases to tilt organically in 3D lens
-        tilt_prob = 0.30 + 0.01 * (track_seed % 25)
-        has_sustained_tilt = (rng.random() < tilt_prob)
-        steady_tilt = (rng.choice((-1, 1)) * rng.uniform(3.8, 8.2)) if has_sustained_tilt else 0.0
-
-        # Snappy 0.26s spring entry with more overshoot for Apple-feel pop
+        # Smooth 0.24s damped entrance with ZERO abrupt font-size / shockwave flashing
         line_t = max(0.0, eff_pos - curr_line["time"])
-        line_u = _ease_out_back(min(1.0, line_t / 0.26))
+        line_u = _ease_out_cubic(min(1.0, line_t / 0.24))
         rem = 1.0 - line_u
 
-        dx_in, dy_in, tilt_deg = 0, 0, steady_tilt
-        zoom_scale = 1.0
-        split_dx = 0
-        twist_rad = 0.0
-        wave_amp = 0.0
-        wave_phase = 0.0
-        vault_sy = 1.0
-        row_spread = 0.0
-
+        dx_in, dy_in = 0, 0
         if trans_mode == "swipe_left":
-            dx_in = int(260 * rem)
+            dx_in = int(120 * rem)
         elif trans_mode == "swipe_right":
-            dx_in = int(-260 * rem)
+            dx_in = int(-120 * rem)
         elif trans_mode == "swipe_up":
-            dy_in = int(95 * rem)
+            dy_in = int(48 * rem)
         elif trans_mode == "swipe_down":
-            dy_in = int(-95 * rem)
-        elif trans_mode == "diagonal_left":
-            dx_in, dy_in = int(190 * rem), int(65 * rem)
-            tilt_deg = steady_tilt - 7.0 * max(0.0, rem)
-        elif trans_mode == "diagonal_right":
-            dx_in, dy_in = int(-190 * rem), int(65 * rem)
-            tilt_deg = steady_tilt + 7.0 * max(0.0, rem)
-        elif trans_mode == "zoom_burst":
-            zoom_scale = max(0.52, 0.58 + 0.42 * line_u)
-        elif trans_mode == "split_merge":
-            split_dx = int(155 * rem)
-        elif trans_mode == "vortex_spin":
-            spin_dir = -1.0 if (idx % 2 == 0) else 1.0
-            twist_rad = spin_dir * 0.34 * max(0.0, rem)
-            tilt_deg = steady_tilt + spin_dir * 12.0 * max(0.0, rem)
-            zoom_scale = max(0.58, 0.65 + 0.35 * line_u)
-        elif trans_mode == "vault_flip":
-            vault_sy = max(0.32, min(1.12, 0.36 + 0.64 * line_u))
-            dy_in = int(42 * rem)
-        elif trans_mode == "hyperwave":
-            wave_amp = 0.046 + 0.048 * self._audio_bloom
-            wave_phase = anim_t * 4.4
-        elif trans_mode == "elastic_dome":
-            row_spread = 0.14 * rem
-            zoom_scale = max(0.76, 1.0 + 0.14 * abs(rem))
-        elif trans_mode == "shockwave":
-            zoom_scale = 1.0 + 0.08 * max(0.0, 1.0 - w_u * 2.5) + 0.05 * self._audio_bloom
-
-        if has_sustained_tilt:
-            tilt_deg += 0.85 * math.sin(anim_t * 1.9 + idx) + (steady_tilt * 0.25 * max(0.0, rem))
+            dy_in = int(-48 * rem)
 
         line_canvas = Image.new("RGBA", (LW, LH), (0, 0, 0, 0))
-        # Glow quarter-res layer for active word halo
         glow_q = Image.new("RGBA", (max(32, LW // 4), max(32, LH // 4)), (0, 0, 0, 0))
         qgd = ImageDraw.Draw(glow_q)
         ld = ImageDraw.Draw(line_canvas)
 
-        atk_pulse = max(0.0, 1.0 - w_u * 2.2) if w_idx >= 0 else 0.0
-
-        f_line = self._get_font("bold", int(base_pt * s * zoom_scale))
-        f_emo = self._get_font("emoji", int(base_pt * 0.74 * s * zoom_scale)) if self._font_paths.get("emoji") else None
+        f_line = self._get_font("bold", int(base_pt * s))
+        f_emo = self._get_font("emoji", int(base_pt * 0.74 * s)) if self._font_paths.get("emoji") else None
 
         saved_w, saved_h = self.OVERLAY_W, self.OVERLAY_H
         self.OVERLAY_W, self.OVERLAY_H = LW, LH
 
         done_tint = _lerp_color(text_col, accent, 0.38) if self.auto_sync_colors else accent
-        n_rows = len(raw_chunks)
         for r_i, (row_words, base_wi) in enumerate(raw_chunks):
-            ys = y_slots[r_i]
-            if row_spread > 0.0 and n_rows > 1:
-                ys = ys + (r_i - (n_rows - 1) * 0.5) * row_spread
-            ry = int(LH * max(0.14, min(0.84, ys))) + dy_in
-            r_dx = dx_in + (split_dx if (r_i % 2) else -split_dx)
+            ry = int(LH * y_slots[r_i]) + dy_in
             local_wi = (w_idx - base_wi) if (w_idx >= base_wi and w_idx < base_wi + len(row_words)) else (-2 if w_idx < base_wi else 999)
-            row_img = Image.new("RGBA", (LW, LH), (0, 0, 0, 0)) if r_dx != 0 else line_canvas
-            row_d = ImageDraw.Draw(row_img) if r_dx != 0 else ld
             self._draw_word_line_kinetic(
-                row_img, row_d, ry, row_words,
+                line_canvas, ld, ry, row_words,
                 -1 if local_wi < 0 else (999 if local_wi > len(row_words) else local_wi),
                 w_u, eff_pos, f_line, f_emo,
-                active_col=(255, 255, 255, 255),
+                active_col=(*text_col, 255),
                 done_col=(*done_tint, 248),
                 todo_col=(200, 210, 230, 148),
                 accent_rgb=accent,
                 show_icons=show_icons,
                 glow_layer=None,
-                wave_amp=8.5 if trans_mode == "hyperwave" else 5.0,
-                active_lift=18.0 if trans_mode == "shockwave" else 14.0,
+                wave_amp=0.0,
+                active_lift=8.0,
                 active_pop=True,
                 max_w=LW - 80,
                 anim_t=anim_t,
                 sec_rgb=sec,
             )
-            if r_dx != 0 and -LW < r_dx < LW:
-                line_canvas.alpha_composite(row_img, (r_dx, 0))
 
         self.OVERLAY_W, self.OVERLAY_H = saved_w, saved_h
 
-        sustain_hold = max(0.0, (w_u - 0.55) / 0.45) if w_idx >= 0 else 0.0
-
-        # --- Chromatic aberration on active word (intensified in Prism Split mode) ---
+        # Steady, calm subtle optical edge glow around active word (no blinking/shockwave flashes)
         qcx = glow_q.width // 2
         if words and 0 <= w_idx < len(words):
             cw_txt = words[w_idx]["word"]
-            f_glow_raw = self._get_font("bold", max(8, int(base_pt * s * zoom_scale // 4)))
+            f_glow_raw = self._get_font("bold", max(8, int(base_pt * s // 4)))
             ox_q, oy_q, tw_q, th_q, sh_q, f_glow_q = self._text_box(qgd, cw_txt, f_glow_raw)
             row_hit = 0
             for ri_c, (rw_c, b_wi_c) in enumerate(raw_chunks):
@@ -3575,62 +3544,40 @@ class SyncedLyricsOverlay:
                     break
             qy = max(8, min(glow_q.height - th_q - 8,
                             int(glow_q.height * y_slots[row_hit] - (oy_q + th_q * 0.5))))
-            sh_a = int(130 + 105 * max(atk_pulse, sustain_hold * (0.75 + 0.25 * math.sin(anim_t * 3.8))))
             f_use_q = f_glow_raw if sh_q else f_glow_q
-            sep_px = int(3 + (5 * max(atk_pulse, 0.35 * self._audio_bloom))) if trans_mode == "prism_split" else 3
-            ca_r = _lerp_color(accent, (255, 85, 110), 0.65)
-            self._stamp_text(glow_q, qgd, max(4, qcx - tw_q // 2 - sep_px), qy, cw_txt, f_use_q, (*ca_r, sh_a))
-            ca_b = _lerp_color(sec, (85, 155, 255), 0.58)
-            self._stamp_text(glow_q, qgd, max(4, qcx - tw_q // 2 + sep_px), qy, cw_txt, f_use_q, (*ca_b, sh_a))
-            self._stamp_text(glow_q, qgd, max(4, qcx - tw_q // 2), qy, cw_txt, f_use_q, (255, 255, 255, int(sh_a * 0.72)))
+            ca_r = _lerp_color(accent, (255, 85, 110), 0.50)
+            ca_b = _lerp_color(sec, (85, 155, 255), 0.50)
+            self._stamp_text(glow_q, qgd, max(4, qcx - tw_q // 2 - 2), qy, cw_txt, f_use_q, (*ca_r, 118))
+            self._stamp_text(glow_q, qgd, max(4, qcx - tw_q // 2 + 2), qy, cw_txt, f_use_q, (*ca_b, 118))
 
-            # Beat-pulse radial halo / twin Shockwave ripples around active word area
-            pulse_r = int((tw_q * 0.5 + 18) * (1.0 + 0.28 * atk_pulse))
-            halo_a = int(65 + 88 * atk_pulse)
-            qgd.ellipse([qcx - pulse_r, qy - 8, qcx + pulse_r, qy + th_q + 8],
-                        outline=(*accent, halo_a), width=2)
-            if trans_mode == "shockwave" or atk_pulse > 0.35:
-                prog_sw = max(0.0, min(1.0, w_u * 1.9))
-                sw_r = int((tw_q * 0.5 + 16) + prog_sw * 42)
-                sw_a = int(max(0, (1.0 - prog_sw) * (155 if trans_mode == "shockwave" else 85)))
-                if sw_a > 8:
-                    qgd.ellipse([qcx - sw_r, qy - int(10 + prog_sw * 14), qcx + sw_r, qy + th_q + int(10 + prog_sw * 14)],
-                                outline=(*sec, sw_a), width=2)
-
-            if trans_mode == "prism_split":
-                flare_a = int(55 + 75 * atk_pulse)
-                qgd.arc([10, 10, glow_q.width - 10, glow_q.height - 10], 200, 250, fill=(*ca_r, flare_a), width=2)
-                qgd.arc([10, 10, glow_q.width - 10, glow_q.height - 10], 20, 70, fill=(*ca_b, flare_a), width=2)
-
-        # Frosted upcoming whisper (soft glass row at 28% opacity)
+        # Frosted upcoming whisper
         if next_text:
             f_next = self._get_font("reg", int(19 * s))
             tw_n, th_n = self._measure_text(ld, next_text[:48], f_next)
             whisper_x = max(40, (LW - tw_n) // 2)
-            whisper_y = int(LH * 0.80) + int(5 * max(0.0, rem))
+            whisper_y = int(LH * 0.80) + int(4 * rem)
             ld.rounded_rectangle([whisper_x - 16, whisper_y - 6, whisper_x + tw_n + 16, whisper_y + th_n + 6],
-                                 radius=12, fill=(255, 255, 255, 18))
+                                 radius=12, fill=(255, 255, 255, 20))
             self._draw_text_shadow(ld, whisper_x, whisper_y, next_text[:48], f_next,
-                                   (215, 220, 235, 120), shadow_alpha=140, canvas_img=line_canvas)
+                                   (215, 220, 235, 128), shadow_alpha=140, canvas_img=line_canvas)
 
-        glow_full = glow_q.filter(ImageFilter.GaussianBlur(radius=3.8)).resize((LW, LH), Image.Resampling.BILINEAR)
+        glow_full = glow_q.filter(ImageFilter.GaussianBlur(radius=4.0)).resize((LW, LH), Image.Resampling.BILINEAR)
         lens_combined = Image.alpha_composite(glow_full, line_canvas)
 
-        if abs(vault_sy - 1.0) > 0.03:
-            nh_v = max(24, int(round(LH * vault_sy)))
-            scaled_v = lens_combined.resize((LW, nh_v), Image.Resampling.BILINEAR)
-            tmp_v = Image.new("RGBA", (LW, LH), (0, 0, 0, 0))
-            tmp_v.paste(scaled_v, (0, (LH - nh_v) // 2))
-            lens_combined = tmp_v
+        if dx_in != 0:
+            shifted = Image.new("RGBA", (LW, LH), (0, 0, 0, 0))
+            shifted.alpha_composite(lens_combined, (dx_in, 0))
+            lens_combined = shifted
 
-        if abs(tilt_deg) > 0.2:
-            lens_combined = lens_combined.rotate(tilt_deg, resample=Image.Resampling.BILINEAR)
+        if rem > 0.01:
+            alpha_fade = 0.50 + 0.50 * line_u
+            a_orig = lens_combined.split()[3]
+            lens_combined.putalpha(a_orig.point(lambda p: int(p * alpha_fade)))
 
-        e_boost = self.energy_boost if self.chorus_boost else 0.0
-        warp_k = warp_base_k + 0.09 * atk_pulse + (0.09 + 0.06 * e_boost) * self._audio_bloom + 0.04 * e_boost + 0.028 * math.sin(anim_t * 2.6)
-        mesh = self._get_warp_mesh(
-            LW, LH, warp_k, zoom_base=0.78, twist_rad=twist_rad, wave_amp=wave_amp, wave_phase=wave_phase
-        )
+        if abs(steady_tilt) > 0.2:
+            lens_combined = lens_combined.rotate(steady_tilt, resample=Image.Resampling.BILINEAR)
+
+        mesh = self._get_warp_mesh(LW, LH, warp_base_k, zoom_base=0.78)
         warped = lens_combined.transform((LW, LH), Image.Transform.MESH, mesh, resample=Image.Resampling.BILINEAR)
 
         ox = (W - LW) // 2

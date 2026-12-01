@@ -157,13 +157,13 @@ class MediaMonitor:
         }
 
     def fetch_music_video_url(self, title: str, artist: str = "") -> str:
-        """Looks up an official 1080p HTTPS music video stream matching title + artist."""
+        """Looks up an official 1080p HTTPS music video stream across iTunes storefronts."""
         clean_t = (title or "").strip()
         clean_a = (artist or "").split(",")[0].strip()
         if not clean_t or clean_t in ("No Active Music", "No Media Playing", "Unknown Track"):
             return ""
         ck = (clean_a.lower(), clean_t.lower())
-        if ck in self._mv_cache:
+        if ck in self._mv_cache and self._mv_cache[ck]:
             return self._mv_cache[ck]
 
         import re as _re
@@ -173,42 +173,63 @@ class MediaMonitor:
 
         best_url = ""
         best_score = -1
-        for query in (f"{clean_a} {t_norm}".strip(), t_norm):
-            try:
-                q = urllib.parse.urlencode({"term": query, "entity": "musicVideo", "limit": 6})
-                req = urllib.request.Request(
-                    f"https://itunes.apple.com/search?{q}",
-                    headers={"User-Agent": "SoulsLights/2.3"},
-                )
-                with _urlopen(req, timeout=4.5) as resp:
-                    data = json.loads(resp.read().decode("utf-8"))
-                for item in (data.get("results") or []):
-                    pv = (item.get("previewUrl") or "").strip()
-                    if not pv:
-                        continue
-                    it_t = (item.get("trackName") or "").lower()
-                    it_a = (item.get("artistName") or "").lower()
-                    t_hits = sum(1 for tk in t_toks if tk in it_t)
-                    a_hits = sum(1 for ak in a_toks if ak in it_a)
-                    if t_toks and t_hits == 0:
-                        continue
-                    if a_toks and a_hits == 0:
-                        continue
-                    score = t_hits * 3 + a_hits * 4
-                    if "official" in it_t or t_norm.lower() in it_t:
-                        score += 2
-                    if score > best_score:
-                        best_score = score
-                        best_url = pv
-                if best_url:
-                    break
-            except Exception:
-                continue
+        queries = [f"{clean_a} {t_norm}".strip()]
+        if t_norm and t_norm.lower() != queries[0].lower():
+            queries.append(t_norm)
+        # Search US + regional stores (e.g. IN for Indian/Hindi/Malayalam/Tamil tracks, GB/KR/JP)
+        storefronts = ("US", "IN", "GB", "KR", "JP")
+        for query in queries:
+            for country in storefronts:
+                try:
+                    q = urllib.parse.urlencode({"term": query, "entity": "musicVideo", "country": country, "limit": 8})
+                    req = urllib.request.Request(
+                        f"https://itunes.apple.com/search?{q}",
+                        headers={"User-Agent": "SoulsLights/2.3"},
+                    )
+                    with _urlopen(req, timeout=4.5) as resp:
+                        data = json.loads(resp.read().decode("utf-8"))
+                    for item in (data.get("results") or []):
+                        pv = (item.get("previewUrl") or "").strip()
+                        if not pv:
+                            continue
+                        it_t = (item.get("trackName") or "").lower()
+                        it_a = (item.get("artistName") or "").lower()
+                        t_hits = sum(1 for tk in t_toks if tk in it_t)
+                        a_hits = sum(1 for ak in a_toks if ak in it_a)
+                        if t_toks and t_hits == 0:
+                            continue
+                        if a_toks and a_hits == 0:
+                            continue
+                        score = t_hits * 3 + a_hits * 4
+                        if "official" in it_t or t_norm.lower() in it_t:
+                            score += 2
+                        if score > best_score:
+                            best_score = score
+                            best_url = pv
+                    if best_url and best_score >= 7:
+                        break
+                except Exception:
+                    continue
+            if best_url:
+                break
 
         if len(self._mv_cache) > 48:
             self._mv_cache.clear()
-        self._mv_cache[ck] = best_url
+        if best_url:
+            self._mv_cache[ck] = best_url
         return best_url
+
+    def refresh_music_video(self):
+        """Triggers async MV resolution for the current playing song if not resolved yet."""
+        info = self.current_info
+        title = (info.get("title") or "").strip()
+        artist = (info.get("artist") or "").strip()
+        album = (info.get("album") or "").strip()
+        if not title or title in ("No Active Music", "No Media Playing", "Unknown Track"):
+            return
+        if info.get("music_video_url"):
+            return
+        self._resolve_mv_async((title, artist, album), title, artist)
 
     def _refresh_spotify_token(self) -> str:
         if not self.cfg_mgr:

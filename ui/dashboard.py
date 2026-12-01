@@ -16,7 +16,33 @@ from core.qr_gen import render_qr_rgba
 
 if IS_WIN:
     import ctypes
-    from core.win32_utils import user32, RECT
+    from ctypes import wintypes
+    import uuid
+    from core.win32_utils import (
+        user32, kernel32, RECT, POINT, WNDCLASSEXW, WNDPROC, LRESULT,
+        LayeredSurface, HWND_BOTTOM, WS_POPUP,
+        WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_NOACTIVATE,
+        SWP_NOMOVE, SWP_NOSIZE, SWP_NOACTIVATE, SW_HIDE, SW_SHOWNOACTIVATE,
+    )
+
+    class _MINI_WINDOWPOS(ctypes.Structure):
+        _fields_ = [
+            ("hwnd", wintypes.HWND),
+            ("hwndInsertAfter", wintypes.HWND),
+            ("x", ctypes.c_int),
+            ("y", ctypes.c_int),
+            ("cx", ctypes.c_int),
+            ("cy", ctypes.c_int),
+            ("flags", wintypes.UINT),
+        ]
+
+    try:
+        user32.SetCapture.argtypes = [wintypes.HWND]
+        user32.SetCapture.restype = wintypes.HWND
+    except Exception:
+        pass
+elif IS_MAC:
+    from core.mac_utils import MacOverlayWindow, MacLayeredSurface
 
 ctk.set_appearance_mode("Dark")
 ctk.set_default_color_theme("blue")
@@ -543,108 +569,231 @@ def _render_style_preview(style_name: str, w: int, h: int, c_left: tuple, c_righ
     return img
 
 
-class MiniPlayerPill(tk.Toplevel):
-    """Compact floating frosted glass pill on desktop (album art + live waveform + inline controls)."""
+class MiniPlayerPill:
+    """Desktop-only per-pixel transparent Liquid-Glass pill (album art + live waveform + playback)."""
 
-    PILL_W = 368
-    PILL_H = 66
+    PILL_W = 344
+    PILL_H = 68
 
     def __init__(self, dashboard):
-        super().__init__(dashboard)
         self.dash = dashboard
-        self.withdraw()
-        self.overrideredirect(True)
-        self.configure(bg="#0E1019")
-        try:
-            self.attributes("-topmost", True)
-        except Exception:
-            pass
-
-        mons = get_monitors()
-        prim = [m for m in mons if m["primary"]] or mons[:1]
-        m = prim[0]
-        x0 = m["x"] + max(16, m["w"] - self.PILL_W - 28)
-        y0 = m["y"] + max(16, m["h"] - self.PILL_H - 96)
-        self.geometry(f"{self.PILL_W}x{self.PILL_H}+{x0}+{y0}")
-
-        self.canvas = tk.Canvas(self, width=self.PILL_W, height=self.PILL_H, bg="#0E1019", highlightthickness=0, bd=0)
-        self.canvas.pack(fill="both", expand=True)
-        self.img_item = self.canvas.create_image(0, 0, anchor="nw")
-        self._photo = None
         self._art_sig = None
         self._art_patch = None
         self._hits = []
-        self._drag_off = None
         self._phase = 0.0
         self._bars = [0.22] * 12
         self._visible = False
         self._tick_job = None
+        self._disposed = False
 
-        self.canvas.bind("<Button-1>", self._on_click)
-        self.canvas.bind("<B1-Motion>", self._on_drag)
-        self.canvas.bind("<ButtonRelease-1>", self._on_release)
-        self.canvas.bind("<Motion>", self._on_move)
-        self.after(40, self._apply_native_polish)
+        mons = get_monitors()
+        prim = [m for m in mons if m["primary"]] or mons[:1]
+        m = prim[0]
+        self._win_x = m["x"] + max(16, m["w"] - self.PILL_W - 28)
+        self._win_y = m["y"] + max(16, m["h"] - self.PILL_H - 96)
 
-    def _apply_native_polish(self):
-        if IS_WIN:
+        self._hwnd = None
+        self._surf = None
+        self._wndproc_ref = None
+        self._cls_name = None
+        self._dragging = False
+        self._drag_off = None
+        self._last_fg = None
+        self._mac_win = None
+        self._mac_surf = None
+
+    def _ensure_native_window(self):
+        if self._disposed:
+            return
+        if IS_WIN and not self._hwnd:
+            self._surf = LayeredSurface(self.PILL_W, self.PILL_H)
+            self._wndproc_ref = WNDPROC(self._wnd_proc)
+            hinst = kernel32.GetModuleHandleW(None)
+            cls_name = f"SoulsLightsMiniPill_{uuid.uuid4().hex[:8]}"
+            wc = WNDCLASSEXW()
+            wc.cbSize = ctypes.sizeof(WNDCLASSEXW)
+            wc.style = 0
+            wc.lpfnWndProc = ctypes.cast(self._wndproc_ref, ctypes.c_void_p).value
+            wc.hInstance = hinst
+            wc.lpszClassName = cls_name
+            user32.RegisterClassExW(ctypes.byref(wc))
+            self._cls_name = cls_name
+            ex_style = WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE
+            self._hwnd = user32.CreateWindowExW(
+                ex_style, cls_name, "SoulsLights Mini", WS_POPUP,
+                self._win_x, self._win_y, self.PILL_W, self.PILL_H,
+                None, None, hinst, None,
+            )
+        elif IS_MAC and not self._mac_win:
+            self._mac_surf = MacLayeredSurface(self.PILL_W, self.PILL_H)
+            self._mac_win = MacOverlayWindow(
+                self._win_x, self._win_y, self.PILL_W, self.PILL_H,
+                role="desktop_lyrics", click_through=False,
+                on_move=self._on_mac_move, on_click=self._on_mac_click,
+            )
+
+    def _ensure_desktop_z(self):
+        """Pins the mini player strictly on Desktop behind all open apps and above desktop wallpaper/backdrop."""
+        if not IS_WIN or not self._hwnd:
+            return
+        try:
+            user32.SetWindowPos(
+                self._hwnd, HWND_BOTTOM, 0, 0, 0, 0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            )
+            bd = getattr(getattr(self.dash, "engine", None), "backdrop_engine", None)
+            if bd and getattr(bd, "mode", "Desktop Layer") != "Cinema Stage":
+                for bh in list(getattr(bd, "_hwnds", []) or []):
+                    if bh:
+                        user32.SetWindowPos(
+                            bh, self._hwnd, 0, 0, 0, 0,
+                            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                        )
+        except Exception:
+            pass
+
+    def _wnd_proc(self, hwnd, msg, wparam, lparam):
+        if msg == 0x0021:  # WM_MOUSEACTIVATE -> MA_NOACTIVATE
+            return 3
+        if msg == 0x0046:  # WM_WINDOWPOSCHANGING
             try:
-                self.update_idletasks()
-                hwnd = int(user32.GetParent(self.winfo_id()) or self.winfo_id())
-                dwm = ctypes.windll.dwmapi
-                dwm.DwmSetWindowAttribute.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_void_p, ctypes.c_ulong]
-                dwm.DwmSetWindowAttribute.restype = ctypes.c_long
-                for attr, val in ((20, 1), (33, 2)):
-                    cv = ctypes.c_int(val)
-                    dwm.DwmSetWindowAttribute(hwnd, attr, ctypes.byref(cv), ctypes.sizeof(cv))
+                wp = ctypes.cast(lparam, ctypes.POINTER(_MINI_WINDOWPOS))
+                wp.contents.hwndInsertAfter = HWND_BOTTOM
+                wp.contents.flags |= SWP_NOACTIVATE
             except Exception:
                 pass
-        elif IS_MAC:
-            try:
-                import Foundation, AppKit
-                def _mac_round():
-                    for win in AppKit.NSApp.windows():
-                        try:
-                            if abs(win.frame().size.width - self.PILL_W) < 4 and abs(win.frame().size.height - self.PILL_H) < 4:
-                                win.setLevel_(AppKit.NSFloatingWindowLevel)
-                                cv = win.contentView()
-                                if cv:
-                                    cv.setWantsLayer_(True)
-                                    cv.layer().setCornerRadius_(18.0)
-                                    cv.layer().setMasksToBounds_(True)
-                                break
-                        except Exception:
-                            pass
-                Foundation.NSOperationQueue.mainQueue().addOperationWithBlock_(_mac_round)
-            except Exception:
-                pass
+            return 0
+        if msg == 0x0201:  # WM_LBUTTONDOWN
+            lx = ctypes.c_short(lparam & 0xFFFF).value
+            ly = ctypes.c_short((lparam >> 16) & 0xFFFF).value
+            act = self._hit(lx, ly)
+            if act:
+                self._dragging = False
+                self._drag_off = None
+                try:
+                    self.dash.after(0, lambda a=act: self._trigger_hit(a))
+                except Exception:
+                    pass
+            else:
+                pt = POINT()
+                user32.GetCursorPos(ctypes.byref(pt))
+                self._drag_off = (int(pt.x) - self._win_x, int(pt.y) - self._win_y)
+                self._dragging = True
+                try:
+                    user32.SetCapture(hwnd)
+                except Exception:
+                    pass
+            return 0
+        if msg == 0x0200:  # WM_MOUSEMOVE
+            if self._dragging and self._drag_off is not None:
+                if not (wparam & 0x0001):
+                    self._dragging = False
+                    try:
+                        user32.ReleaseCapture()
+                    except Exception:
+                        pass
+                    return 0
+                pt = POINT()
+                user32.GetCursorPos(ctypes.byref(pt))
+                self._win_x = int(pt.x) - self._drag_off[0]
+                self._win_y = int(pt.y) - self._drag_off[1]
+                user32.SetWindowPos(
+                    hwnd, HWND_BOTTOM, self._win_x, self._win_y, 0, 0,
+                    SWP_NOSIZE | SWP_NOACTIVATE,
+                )
+                self._ensure_desktop_z()
+            return 0
+        if msg == 0x0202:  # WM_LBUTTONUP
+            if self._dragging:
+                self._dragging = False
+                self._drag_off = None
+                try:
+                    user32.ReleaseCapture()
+                except Exception:
+                    pass
+            return 0
+        return user32.DefWindowProcW(hwnd, msg, wparam, lparam)
+
+    def _on_mac_move(self, nx: int, ny: int):
+        self._win_x, self._win_y = int(nx), int(ny)
+
+    def _on_mac_click(self, lx: int, ly: int) -> bool:
+        act = self._hit(lx, ly)
+        if not act:
+            return False
+        self._trigger_hit(act)
+        return True
+
+    def _trigger_hit(self, act: str):
+        if act == "prev":
+            self.dash.media_mon.send_previous()
+        elif act == "play":
+            self.dash.media_mon.send_play_pause()
+        elif act == "next":
+            self.dash.media_mon.send_next()
 
     def show_pill(self):
-        if not self._visible:
-            self._visible = True
-            self.deiconify()
-            self.lift()
-            self._schedule_tick()
+        if self._disposed or self._visible:
+            return
+        self._visible = True
+        self._ensure_native_window()
+        self._render()
+        if IS_WIN and self._hwnd:
+            user32.ShowWindow(self._hwnd, SW_SHOWNOACTIVATE)
+            self._ensure_desktop_z()
+        elif IS_MAC and self._mac_win:
+            self._mac_win.set_role("desktop_lyrics")
+            self._mac_win.set_visible(True)
+        self._schedule_tick()
 
     def hide_pill(self):
         self._visible = False
         if self._tick_job:
             try:
-                self.after_cancel(self._tick_job)
+                self.dash.after_cancel(self._tick_job)
             except Exception:
                 pass
             self._tick_job = None
-        self.withdraw()
+        if IS_WIN and self._hwnd:
+            try:
+                user32.ShowWindow(self._hwnd, SW_HIDE)
+            except Exception:
+                pass
+        elif IS_MAC and self._mac_win:
+            try:
+                self._mac_win.set_visible(False)
+            except Exception:
+                pass
+
+    def destroy(self):
+        self.hide_pill()
+        self._disposed = True
+        if IS_WIN:
+            if self._hwnd:
+                try:
+                    user32.DestroyWindow(self._hwnd)
+                except Exception:
+                    pass
+                self._hwnd = None
+            if self._surf:
+                try:
+                    self._surf.dispose()
+                except Exception:
+                    pass
+                self._surf = None
+        elif IS_MAC and self._mac_win:
+            try:
+                self._mac_win.dispose()
+            except Exception:
+                pass
+            self._mac_win = None
+            self._mac_surf = None
 
     def _schedule_tick(self):
-        if not self._visible:
+        if not self._visible or self._disposed:
             return
         self._render()
-        self._tick_job = self.after(55, self._schedule_tick)
-
-    def _on_move(self, evt):
-        hit = self._hit(evt.x, evt.y)
-        self.canvas.configure(cursor="hand2" if hit else "fleur")
+        self._tick_job = self.dash.after(55, self._schedule_tick)
 
     def _hit(self, x: int, y: int):
         for act, (x0, y0, x1, y1) in self._hits:
@@ -652,40 +801,9 @@ class MiniPlayerPill(tk.Toplevel):
                 return act
         return None
 
-    def _on_click(self, evt):
-        act = self._hit(evt.x, evt.y)
-        if not act:
-            cx, cy = get_cursor_pos(evt)
-            self._drag_off = (cx - self.winfo_rootx(), cy - self.winfo_rooty())
-            return
-        self._drag_off = None
-        if act == "prev":
-            self.dash.media_mon.send_previous()
-        elif act == "play":
-            self.dash.media_mon.send_play_pause()
-        elif act == "next":
-            self.dash.media_mon.send_next()
-        elif act == "open_hub":
-            self.dash.show_window()
-        elif act == "close":
-            self.dash.mini_player_var.set(False)
-            self.dash.cfg_mgr.config.setdefault("system", {})["mini_player"] = False
-            self.dash.cfg_mgr.save_config()
-            self.hide_pill()
-            if self.dash._active_popover == "Options":
-                self.dash._render_popover()
-
-    def _on_drag(self, evt):
-        if not self._drag_off:
-            return
-        cx, cy = get_cursor_pos(evt)
-        self.geometry(f"+{cx - self._drag_off[0]}+{cy - self._drag_off[1]}")
-
-    def _on_release(self, _evt):
-        self._drag_off = None
-
     def _render(self):
         W, H = self.PILL_W, self.PILL_H
+        R = 22
         info = self.dash.current_media or {}
         title = (info.get("title") or "SoulsLights Ready").strip()
         artist = (info.get("artist") or info.get("source") or "Idle").strip()
@@ -706,15 +824,16 @@ class MiniPlayerPill(tk.Toplevel):
         e_lvl = float(getattr(self.dash.engine.lyrics_engine, "energy_boost", 0.0))
 
         self._phase += 0.24 if is_play else 0.04
-        img = Image.new("RGBA", (W, H), (14, 16, 25, 255))
-        d = ImageDraw.Draw(img)
-        # Subtle dual-color glass wash along top/left
+        panel_fill = Image.new("RGBA", (W, H), (22, 20, 38, 214))
         wash = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-        ImageDraw.Draw(wash).ellipse([-40, -30, 170, 90], fill=(*c1, 44))
-        ImageDraw.Draw(wash).ellipse([W - 140, -25, W + 30, 88], fill=(*c2, 34))
+        ImageDraw.Draw(wash).ellipse([-40, -30, 170, 92], fill=(*c1, 64))
+        ImageDraw.Draw(wash).ellipse([W - 140, -25, W + 30, 90], fill=(*c2, 52))
         wash = wash.filter(ImageFilter.GaussianBlur(radius=16))
-        img = Image.alpha_composite(img, wash)
-        img.alpha_composite(_rounded_outline_overlay(W, H, 18, (216, 180, 254, 110), width=1), (0, 0))
+        panel_fill = Image.alpha_composite(panel_fill, wash)
+
+        img = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+        img.paste(panel_fill, (0, 0), _rounded_mask(W, H, R))
+        img.alpha_composite(_rounded_outline_overlay(W, H, R, (216, 180, 254, 140), width=1), (0, 0))
 
         # Mini Album Art (44x44)
         thumb = info.get("thumbnail_img")
@@ -732,29 +851,29 @@ class MiniPlayerPill(tk.Toplevel):
                 ar.alpha_composite(_get_hi_icon("music_note", 24, True), (10, 10))
             patch = Image.new("RGBA", (art_sz, art_sz), (0, 0, 0, 0))
             patch.paste(ar, (0, 0), _rounded_mask(art_sz, art_sz, 10))
-            patch.alpha_composite(_rounded_outline_overlay(art_sz, art_sz, 10, (255, 255, 255, 70), width=1), (0, 0))
+            patch.alpha_composite(_rounded_outline_overlay(art_sz, art_sz, 10, (255, 255, 255, 88), width=1), (0, 0))
             self._art_patch = patch
 
         if self._art_patch is not None:
-            img.alpha_composite(self._art_patch, (11, 11))
+            img.alpha_composite(self._art_patch, (12, 12))
 
         d = ImageDraw.Draw(img)
         f_t = _load_font("segoeuib.ttf", 12)
         f_a = _load_font("segoeui.ttf", 10)
-        tx = 64
-        max_tw = 152
+        tx = 66
+        max_tw = 148
         t_disp = title
         while len(t_disp) > 4 and d.textlength(t_disp, font=f_t) > max_tw:
             t_disp = t_disp[:-2] + "…"
         a_disp = artist
         while len(a_disp) > 4 and d.textlength(a_disp, font=f_a) > max_tw:
             a_disp = a_disp[:-2] + "…"
-        d.text((tx, 10), t_disp, font=f_t, fill=(246, 248, 255, 250))
-        d.text((tx, 25), a_disp, font=f_a, fill=(176, 184, 204, 210))
+        d.text((tx, 10), t_disp, font=f_t, fill=(248, 249, 255, 252))
+        d.text((tx, 25), a_disp, font=f_a, fill=(192, 198, 222, 224))
 
         # 12-bar reactive waveform strip
         bx0 = tx
-        by_base = 55
+        by_base = 56
         for bi in range(12):
             if is_play:
                 tgt = 0.25 + 0.55 * abs(math.sin(self._phase * 1.15 + bi * 0.65)) * (0.75 + 0.55 * e_lvl)
@@ -768,27 +887,27 @@ class MiniPlayerPill(tk.Toplevel):
                 int(c1[0] + (c2[0] - c1[0]) * u_b),
                 int(c1[1] + (c2[1] - c1[1]) * u_b),
                 int(c1[2] + (c2[2] - c1[2]) * u_b),
-                235 if is_play else 115,
+                240 if is_play else 130,
             )
             bx = bx0 + bi * 7
             d.rounded_rectangle([bx, by_base - bh, bx + 4, by_base], radius=2, fill=b_col)
 
-        # Inline playback + Hub + Close buttons
+        # Inline translucent playback controls (no close/fullscreen buttons — toggled inside app)
         hits = []
-        ctrl_x = 224
+        ctrl_x = 228
         btn_specs = [
-            ("prev", ctrl_x, 19, 28, False),
-            ("play", ctrl_x + 32, 16, 34, True),
-            ("next", ctrl_x + 70, 19, 28, False),
+            ("prev", ctrl_x, 20, 28, False),
+            ("play", ctrl_x + 33, 16, 36, True),
+            ("next", ctrl_x + 74, 20, 28, False),
         ]
         for bid, bx, by, bsz, is_pri in btn_specs:
             bm = _rounded_mask(bsz, bsz, bsz // 2)
-            fill_b = (*c2, 235) if is_pri else (255, 255, 255, 24)
+            fill_b = (*c2, 240) if is_pri else (58, 52, 92, 196)
             img.paste(Image.new("RGBA", (bsz, bsz), fill_b), (bx, by), bm)
-            img.alpha_composite(_rounded_outline_overlay(bsz, bsz, bsz // 2, (255, 255, 255, 110 if is_pri else 48)), (bx, by))
+            img.alpha_composite(_rounded_outline_overlay(bsz, bsz, bsz // 2, (255, 255, 255, 145 if is_pri else 118)), (bx, by))
             bd = ImageDraw.Draw(img)
             mcx, mcy = bx + bsz // 2, by + bsz // 2
-            fg = (255, 255, 255, 248)
+            fg = (255, 255, 255, 250)
             if bid == "prev":
                 bd.polygon([(mcx + 3, mcy - 4), (mcx - 3, mcy), (mcx + 3, mcy + 4)], fill=fg)
                 bd.rectangle([mcx - 5, mcy - 4, mcx - 3, mcy + 4], fill=fg)
@@ -803,18 +922,21 @@ class MiniPlayerPill(tk.Toplevel):
                     bd.polygon([(mcx - 3, mcy - 5), (mcx + 5, mcy), (mcx - 3, mcy + 5)], fill=fg)
             hits.append((bid, (bx, by, bx + bsz, by + bsz)))
 
-        # Hub expand pill & mini close pill at far right
-        bd = ImageDraw.Draw(img)
-        hx0, hy0 = W - 36, 9
-        img.alpha_composite(_get_hi_icon("win_max", 13), (hx0, hy0))
-        hits.append(("open_hub", (hx0 - 3, hy0 - 3, hx0 + 16, hy0 + 16)))
-        cx0, cy0 = W - 20, 9
-        img.alpha_composite(_get_hi_icon("win_close", 13), (cx0, cy0))
-        hits.append(("close", (cx0 - 3, cy0 - 3, cx0 + 16, cy0 + 16)))
-
         self._hits = hits
-        self._photo = ImageTk.PhotoImage(img)
-        self.canvas.itemconfig(self.img_item, image=self._photo)
+        # Premultiply RGB by alpha for silky per-pixel compositing with zero dark fringing
+        a_ch = img.split()[3]
+        premul = Image.composite(img.convert("RGB"), Image.new("RGB", (W, H), (0, 0, 0)), a_ch)
+        premul.putalpha(a_ch)
+        if IS_WIN and self._surf and self._hwnd:
+            self._surf.upload_pil_rgba(premul)
+            self._surf.present(self._hwnd, self._win_x, self._win_y, master_alpha=255)
+            fg = user32.GetForegroundWindow()
+            if fg != self._last_fg:
+                self._last_fg = fg
+                self._ensure_desktop_z()
+        elif IS_MAC and self._mac_surf and self._mac_win:
+            self._mac_surf.upload_pil_rgba(premul)
+            self._mac_surf.present(self._mac_win, master_alpha=255)
 
 
 class UnifiedDashboard(ctk.CTk):
@@ -1138,9 +1260,11 @@ class UnifiedDashboard(ctk.CTk):
         hero.alpha_composite(fade_band, (0, hh - 42))
         d = ImageDraw.Draw(hero)
 
-        # Left < and Right > 4x supersampled smooth vector chevrons (matching Pic 1)
-        hero.alpha_composite(_get_hi_icon("chev_l", 32), (16, hh // 2 - 16))
-        hero.alpha_composite(_get_hi_icon("chev_r", 32), (w - 48, hh // 2 - 16))
+        # Left < and Right > 4x supersampled smooth vector chevrons in translucent circular pills
+        _draw_frosted_pill(hero, (12, hh // 2 - 22, 56, hh // 2 + 22), radius=22, tint=(44, 38, 72, 188), border_col=(235, 222, 255, 112))
+        _draw_frosted_pill(hero, (w - 56, hh // 2 - 22, w - 12, hh // 2 + 22), radius=22, tint=(44, 38, 72, 188), border_col=(235, 222, 255, 112))
+        hero.alpha_composite(_get_hi_icon("chev_l", 32), (18, hh // 2 - 16))
+        hero.alpha_composite(_get_hi_icon("chev_r", 32), (w - 50, hh // 2 - 16))
         d = ImageDraw.Draw(hero)
 
         # Bottom-Left Category + Large Georgia Serif Title + Subtitle (matching Pic 1)
@@ -1168,7 +1292,7 @@ class UnifiedDashboard(ctk.CTk):
             pm = _rounded_mask(40, 40, 20)
             hero.paste(Image.new("RGBA", (40, 40), (255, 255, 255, 248)), (px0, py0), pm)
         else:
-            _draw_frosted_pill(hero, (px0, py0, px1, py1), radius=20, tint=(30, 34, 42, 140), border_col=(255, 255, 255, 82))
+            _draw_frosted_pill(hero, (px0, py0, px1, py1), radius=20, tint=(46, 40, 74, 192), border_col=(235, 222, 255, 118))
         hero.alpha_composite(_get_hi_icon("pin", 20, self._pinned_top), (px0 + 10, py0 + 10))
         d = ImageDraw.Draw(hero)
 
@@ -1214,7 +1338,7 @@ class UnifiedDashboard(ctk.CTk):
         # Center Liquid-Glass Nav Capsule: Lyrics | Glow | Screen | Options
         nav_w = 340
         nx0, ny0, nx1, ny1 = w // 2 - nav_w // 2, 10, w // 2 + nav_w // 2, 46
-        _draw_frosted_pill(base, (nx0, ny0, nx1, ny1), radius=18, tint=(20, 18, 30, 152), border_col=(216, 180, 254, 72))
+        _draw_frosted_pill(base, (nx0, ny0, nx1, ny1), radius=18, tint=(38, 32, 62, 198), border_col=(230, 210, 255, 112))
 
         nav_hits = []
         f_nav = _load_font("segoeuib.ttf", 12)
@@ -1229,14 +1353,14 @@ class UnifiedDashboard(ctk.CTk):
             if is_act or is_hov:
                 pw_s, ph_s = sx1 - sx0 - 8, ny1 - ny0 - 8
                 pm = _rounded_mask(pw_s, ph_s, 14)
-                fill_col = (147, 51, 234, 138) if is_act else (255, 255, 255, 28)
+                fill_col = (147, 51, 234, 178) if is_act else (72, 58, 114, 196)
                 base.paste(Image.new("RGBA", (pw_s, ph_s), fill_col), (sx0 + 4, ny0 + 4), pm)
                 if is_act:
-                    base.alpha_composite(_rounded_outline_overlay(pw_s, ph_s, 14, (216, 180, 254, 135)), (sx0 + 4, ny0 + 4))
+                    base.alpha_composite(_rounded_outline_overlay(pw_s, ph_s, 14, (216, 180, 254, 155)), (sx0 + 4, ny0 + 4))
             d = ImageDraw.Draw(base)
             f_u = f_nav if is_act else f_nav_r
             tw = d.textlength(label, font=f_u)
-            d.text((sx0 + (slot_w - tw) / 2, ny0 + 10), label, font=f_u, fill=(255, 255, 255, 252 if (is_act or is_hov) else 215))
+            d.text((sx0 + (slot_w - tw) / 2, ny0 + 10), label, font=f_u, fill=(255, 255, 255, 252 if (is_act or is_hov) else 225))
             nav_hits.append((f"nav:{label}", (sx0, ny0, sx1, ny1)))
 
         # Right Liquid-Glass Pills (shift right on macOS since native titlebar holds traffic lights)
@@ -1247,7 +1371,7 @@ class UnifiedDashboard(ctk.CTk):
         mp_x0 = mp_x1 - 76
 
         # Right Liquid-Glass Pill 1: Authentic Spotify Emblem + Double Eighth Music Note (4x smooth!)
-        _draw_frosted_pill(base, (mp_x0, 10, mp_x1, 46), radius=18, tint=(20, 18, 30, 152), border_col=(255, 255, 255, 76))
+        _draw_frosted_pill(base, (mp_x0, 10, mp_x1, 46), radius=18, tint=(38, 32, 62, 198), border_col=(235, 222, 255, 112))
         is_play = (self.current_media.get("status") == "Playing")
         base.alpha_composite(_get_hi_icon("spotify", 24), (mp_x0 + 8, 16))
         base.alpha_composite(_get_hi_icon("music_note", 24, is_play), (mp_x0 + 42, 16))
@@ -1258,7 +1382,7 @@ class UnifiedDashboard(ctk.CTk):
         nav_hits.append(("media_toggle", (mp_x0, 10, mp_x1, 46)))
 
         # Right Liquid-Glass Pill 2: Lock + Refresh + Power (all 4x supersampled!)
-        _draw_frosted_pill(base, (ap_x0, 10, ap_x1, 46), radius=18, tint=(20, 18, 30, 152), border_col=(255, 255, 255, 76))
+        _draw_frosted_pill(base, (ap_x0, 10, ap_x1, 46), radius=18, tint=(38, 32, 62, 198), border_col=(235, 222, 255, 112))
         is_lk = self.click_through_var.get()
         is_pwr = self.master_switch_var.get()
         base.alpha_composite(_get_hi_icon("lock_closed" if is_lk else "lock_open", 18), (ap_x0 + 11, 19))
@@ -1269,7 +1393,8 @@ class UnifiedDashboard(ctk.CTk):
         nav_hits.append(("toggle_power", (ap_x0 + 59, 10, ap_x1, 46)))
 
         if IS_WIN:
-            # Minimal 4x antialiased top-right window controls (— □ ×) on frameless Windows window
+            # Translucent Liquid-Glass capsule behind top-right window controls (— □ ×)
+            _draw_frosted_pill(base, (w - 94, 10, w - 6, 46), radius=18, tint=(38, 32, 62, 198), border_col=(235, 222, 255, 112))
             base.alpha_composite(_get_hi_icon("win_min", 18), (w - 86, 19))
             base.alpha_composite(_get_hi_icon("win_max", 18), (w - 58, 19))
             base.alpha_composite(_get_hi_icon("win_close", 18), (w - 31, 19))
@@ -1588,7 +1713,7 @@ class UnifiedDashboard(ctk.CTk):
             sd.rounded_rectangle([0, 0, sw * sc - 1, sh * sc - 1], radius=sh, outline=(216, 180, 254, 150), width=2)
             kx = (sw - sh + 3) * sc
         else:
-            sd.rounded_rectangle([0, 0, sw * sc - 1, sh * sc - 1], radius=sh, fill=(255, 255, 255, 28), outline=(255, 255, 255, 65), width=2)
+            sd.rounded_rectangle([0, 0, sw * sc - 1, sh * sc - 1], radius=sh, fill=(58, 50, 90, 196), outline=(216, 180, 254, 128), width=2)
             kx = 3 * sc
         kr = (sh - 6) * sc
         sd.ellipse([kx, 3 * sc, kx + kr, 3 * sc + kr], fill=(255, 255, 255, 248))
@@ -1619,7 +1744,7 @@ class UnifiedDashboard(ctk.CTk):
         td = ImageDraw.Draw(tr)
         mid_y = 12 * sc
         gy0, gy1 = mid_y - (tr_h * sc) // 2, mid_y + (tr_h * sc) // 2
-        td.rounded_rectangle([0, gy0, sw * sc - 1, gy1], radius=(tr_h * sc) // 2, fill=(255, 255, 255, 32))
+        td.rounded_rectangle([0, gy0, sw * sc - 1, gy1], radius=(tr_h * sc) // 2, fill=(64, 56, 94, 180))
         u = max(0.0, min(1.0, float(norm)))
         fill_w = max(tr_h * sc, int(sw * sc * u))
         if u > 0.005:
@@ -1655,11 +1780,11 @@ class UnifiedDashboard(ctk.CTk):
                 panel.alpha_composite(_rounded_outline_overlay(cw, ch, 13, (233, 213, 255, 195)), (cx, cy))
                 tcol = (255, 255, 255, 255)
             else:
-                fill_c = (147, 51, 234, 54) if is_hov else (255, 255, 255, 20)
+                fill_c = (74, 58, 118, 212) if is_hov else (48, 42, 78, 194)
                 panel.paste(Image.new("RGBA", (cw, ch), fill_c), (cx, cy), cm)
-                rim_c = (192, 132, 252, 130) if is_hov else (255, 255, 255, 48)
+                rim_c = (216, 180, 254, 165) if is_hov else (255, 255, 255, 96)
                 panel.alpha_composite(_rounded_outline_overlay(cw, ch, 13, rim_c), (cx, cy))
-                tcol = (240, 236, 252, 235 if is_hov else 205)
+                tcol = (248, 245, 255, 245 if is_hov else 225)
             d = ImageDraw.Draw(panel)
             d.text((cx + 11, cy + 5), disp, font=font_chip, fill=tcol)
             self._popover_hits.append((act_full, (off_x + cx, off_y + cy, off_x + cx + cw, off_y + cy + ch)))
@@ -1682,7 +1807,7 @@ class UnifiedDashboard(ctk.CTk):
         colors_list = list(amb.get("custom_colors") or [amb.get("color_1", "#6366F1"), amb.get("color_2", "#EC4899")])
         pop_w = 604 if key == "Glow" else 584
         extra_col_rows = max(0, (len(colors_list) + 2) // 13) if key == "Glow" else 0
-        pop_h = {"Lyrics": 516, "Glow": 506 + extra_col_rows * 30, "Screen": 468, "Options": 532}.get(key, 340)
+        pop_h = {"Lyrics": 496, "Glow": 506 + extra_col_rows * 30, "Screen": 468, "Options": 532}.get(key, 340)
         px0 = max(18, (w - pop_w) // 2)
         py0 = 56
         self._popover_rect = (px0, py0, px0 + pop_w, py0 + pop_h)
@@ -1721,8 +1846,9 @@ class UnifiedDashboard(ctk.CTk):
         d.text((pad, 16), titles.get(key, key), font=f_title, fill=(248, 246, 255, 250))
         cx_btn = pop_w - pad - 26
         cm_x = _rounded_mask(26, 26, 13)
-        panel.paste(Image.new("RGBA", (26, 26), (255, 255, 255, 26)), (cx_btn, 14), cm_x)
-        panel.alpha_composite(_get_hi_icon("win_close", 14, (235, 230, 250, 235)), (cx_btn + 6, 20))
+        panel.paste(Image.new("RGBA", (26, 26), (62, 52, 92, 205)), (cx_btn, 14), cm_x)
+        panel.alpha_composite(_rounded_outline_overlay(26, 26, 13, (216, 180, 254, 130)), (cx_btn, 14))
+        panel.alpha_composite(_get_hi_icon("win_close", 14, (245, 242, 255, 245)), (cx_btn + 6, 20))
         self._popover_hits.append(("pop:close", (px0 + cx_btn, py0 + 14, px0 + cx_btn + 26, py0 + 40)))
         d = ImageDraw.Draw(panel)
         d.line([(pad, 48), (pop_w - pad, 48)], fill=(216, 180, 254, 42), width=1)
@@ -1754,12 +1880,6 @@ class UnifiedDashboard(ctk.CTk):
             y = self._draw_pop_chips(panel, pad, y, inner_w, fonts, lyr.get("font", "Geometric"), "font", px0, py0, f_chip) + 10
 
             d = ImageDraw.Draw(panel)
-            d.text((pad, y), "FISHEYE EFFECT", font=f_sec, fill=(192, 132, 252, 220))
-            y += 18
-            fe_opts = ["Auto Mix", "Prism Split", "Vortex Spin", "Elastic Dome", "Hyperwave", "Shockwave", "3D Vault"]
-            y = self._draw_pop_chips(panel, pad, y, inner_w, fe_opts, lyr.get("fisheye_effect", "Auto Mix"), "fe_fx", px0, py0, f_chip) + 10
-
-            d = ImageDraw.Draw(panel)
             d.text((pad, y), "LYRICS SCRIPT  (HINDI / MALAYALAM / TAMIL)", font=f_sec, fill=(192, 132, 252, 220))
             y += 18
             script_map = {
@@ -1768,6 +1888,30 @@ class UnifiedDashboard(ctk.CTk):
                 "Romanized": "Romanized (ABC)",
             }
             y = self._draw_pop_chips(panel, pad, y, inner_w, ["Auto", "Native", "Romanized"], lyr.get("script_mode", "Auto"), "script", px0, py0, f_chip, labels_map=script_map) + 10
+
+            d = ImageDraw.Draw(panel)
+            cur_tc = (lyr.get("custom_text_color") or "#FFFFFF").upper()
+            d.text((pad, y), f"FONT COLOR  ({cur_tc})", font=f_sec, fill=(192, 132, 252, 220))
+            y += 18
+            tc_presets = ["#FFFFFF", "#FDE047", "#38BDF8", "#F472B6", "#A78BFA", "#4ADE80", "#FB7185"]
+            tsx = pad
+            for hxc in tc_presets:
+                rgb_t = tuple(int(hxc.lstrip("#")[k:k + 2], 16) for k in (0, 2, 4))
+                swm = _rounded_mask(26, 22, 11)
+                panel.paste(Image.new("RGBA", (26, 22), (*rgb_t, 255)), (tsx, y), swm)
+                is_sel_t = (cur_tc == hxc)
+                rim_t = (233, 213, 255, 255) if is_sel_t else (255, 255, 255, 130)
+                panel.alpha_composite(_rounded_outline_overlay(26, 22, 11, rim_t, width=2 if is_sel_t else 1), (tsx, y))
+                self._popover_hits.append((f"pop:set_txt_col:{hxc}", (px0 + tsx, py0 + y, px0 + tsx + 26, py0 + y + 22)))
+                tsx += 32
+            pk_w = 88
+            pkm = _rounded_mask(pk_w, 22, 11)
+            panel.paste(Image.new("RGBA", (pk_w, 22), (56, 48, 88, 198)), (tsx, y), pkm)
+            panel.alpha_composite(_rounded_outline_overlay(pk_w, 22, 11, (216, 180, 254, 145)), (tsx, y))
+            d = ImageDraw.Draw(panel)
+            d.text((tsx + 12, y + 3), "Custom...", font=f_chip, fill=(248, 245, 255, 245))
+            self._popover_hits.append(("pop:pick_txt_col", (px0 + tsx, py0 + y, px0 + tsx + pk_w, py0 + y + 22)))
+            y += 30
 
             d = ImageDraw.Draw(panel)
             d.text((pad, y), "MEDIA SOURCE", font=f_sec, fill=(192, 132, 252, 220))
@@ -1819,8 +1963,8 @@ class UnifiedDashboard(ctk.CTk):
                     sy += 28
                 am = _rounded_mask(ap_w, 22, 11)
                 is_add = ap.startswith("+")
-                fill_a = (147, 51, 234, 105) if is_add else (255, 255, 255, 22)
-                rim_a = (216, 180, 254, 155) if is_add else (255, 255, 255, 58)
+                fill_a = (147, 51, 234, 178) if is_add else (54, 46, 84, 196)
+                rim_a = (216, 180, 254, 175) if is_add else (255, 255, 255, 110)
                 panel.paste(Image.new("RGBA", (ap_w, 22), fill_a), (sx, sy), am)
                 panel.alpha_composite(_rounded_outline_overlay(ap_w, 22, 11, rim_a), (sx, sy))
                 d = ImageDraw.Draw(panel)
@@ -1842,7 +1986,7 @@ class UnifiedDashboard(ctk.CTk):
             d = ImageDraw.Draw(panel)
             d.text((pad, y), "ANIMATION MODE", font=f_sec, fill=(192, 132, 252, 220))
             y += 18
-            y = self._draw_pop_chips(panel, pad, y, inner_w, ["Water Drop", "Liquid Flow", "Aurora Wave", "Neon Prism", "Beat Pulse", "Breathing", "Static"], amb.get("animation_mode", "Water Drop"), "anim", px0, py0, f_chip) + 12
+            y = self._draw_pop_chips(panel, pad, y, inner_w, ["Water Drop", "Liquid Flow", "Neon Prism", "Beat Pulse", "Breathing"], amb.get("animation_mode", "Water Drop"), "anim", px0, py0, f_chip) + 12
 
             d = ImageDraw.Draw(panel)
             d.text((pad, y), "TARGET DISPLAY", font=f_sec, fill=(192, 132, 252, 220))
@@ -1904,8 +2048,8 @@ class UnifiedDashboard(ctk.CTk):
                 rx = pad + (bi % 2) * (col_w + 14)
                 ry = y + (bi // 2) * 34
                 km = _rounded_mask(col_w, 28, 10)
-                panel.paste(Image.new("RGBA", (col_w, 28), (255, 255, 255, 16)), (rx, ry), km)
-                panel.alpha_composite(_rounded_outline_overlay(col_w, 28, 10, (192, 132, 252, 72)), (rx, ry))
+                panel.paste(Image.new("RGBA", (col_w, 28), (44, 38, 70, 192)), (rx, ry), km)
+                panel.alpha_composite(_rounded_outline_overlay(col_w, 28, 10, (192, 132, 252, 112)), (rx, ry))
                 km_k = _rounded_mask(108, 20, 7)
                 panel.paste(Image.new("RGBA", (108, 20), (147, 51, 234, 88)), (rx + 6, ry + 4), km_k)
                 d = ImageDraw.Draw(panel)
@@ -1952,8 +2096,8 @@ class UnifiedDashboard(ctk.CTk):
             rx_mob = pad + 104
             rw_mob = inner_w - 104
             um = _rounded_mask(rw_mob, 28, 10)
-            panel.paste(Image.new("RGBA", (rw_mob, 28), (255, 255, 255, 16)), (rx_mob, y), um)
-            panel.alpha_composite(_rounded_outline_overlay(rw_mob, 28, 10, (192, 132, 252, 85)), (rx_mob, y))
+            panel.paste(Image.new("RGBA", (rw_mob, 28), (44, 38, 70, 192)), (rx_mob, y), um)
+            panel.alpha_composite(_rounded_outline_overlay(rw_mob, 28, 10, (192, 132, 252, 120)), (rx_mob, y))
             d = ImageDraw.Draw(panel)
             d.text((rx_mob + 12, y + 7), mob_url, font=f_val, fill=(243, 232, 255, 250))
             self._draw_pop_chips(panel, rx_mob, y + 36, rw_mob, ["Copy URL", "Open", "Copy OBS"], "", "mob", px0, py0, f_chip)
@@ -1986,12 +2130,14 @@ class UnifiedDashboard(ctk.CTk):
             self._nudge_offset(0, reset=True)
         elif act.startswith("font:"):
             self._on_font_change(act[5:])
-        elif act.startswith("fe_fx:"):
-            self._on_fisheye_effect_change(act[6:])
         elif act.startswith("spotify:"):
             self._handle_spotify_action(act[8:])
         elif act.startswith("script:"):
             self._on_script_mode_change(act[7:])
+        elif act.startswith("set_txt_col:"):
+            self._set_lyric_text_color(act[12:])
+        elif act == "pick_txt_col":
+            self._pick_lyric_text_color()
         elif act.startswith("lyr_act:"):
             sub = act[8:]
             if sub == "Reset Stage Pos":
@@ -2239,6 +2385,23 @@ class UnifiedDashboard(ctk.CTk):
         self.cfg_mgr.config["ambient"]["backdrop_style"] = val
         self.cfg_mgr.save_config()
         self.engine.backdrop_engine.set_backdrop_style(val)
+        if val == "Music Video" and hasattr(self.media_mon, "refresh_music_video"):
+            self.media_mon.refresh_music_video()
+
+    def _set_lyric_text_color(self, hex_color: str):
+        hx = (hex_color or "#FFFFFF").strip().upper()
+        if not hx.startswith("#"):
+            hx = "#" + hx
+        self.cfg_mgr.config["lyrics"]["custom_text_color"] = hx
+        self.cfg_mgr.save_config()
+        if hasattr(self.engine.lyrics_engine, "set_text_color"):
+            self.engine.lyrics_engine.set_text_color(hx)
+
+    def _pick_lyric_text_color(self):
+        cur = self.cfg_mgr.config["lyrics"].get("custom_text_color", "#FFFFFF")
+        chosen = colorchooser.askcolor(color=cur, title="Choose Lyric Font Color", parent=self)
+        if chosen and chosen[1]:
+            self._set_lyric_text_color(chosen[1])
 
     def _handle_spotify_action(self, sub: str):
         import webbrowser
@@ -2401,11 +2564,6 @@ class UnifiedDashboard(ctk.CTk):
         self.cfg_mgr.config["lyrics"]["font"] = val
         self.cfg_mgr.save_config()
         self.engine.lyrics_engine.set_font(val)
-
-    def _on_fisheye_effect_change(self, val):
-        self.cfg_mgr.config["lyrics"]["fisheye_effect"] = val
-        self.cfg_mgr.save_config()
-        self.engine.lyrics_engine.set_fisheye_effect(val)
 
     def _on_script_mode_change(self, val):
         self.cfg_mgr.config["lyrics"]["script_mode"] = val
