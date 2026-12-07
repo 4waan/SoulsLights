@@ -2503,7 +2503,10 @@ class SyncedLyricsOverlay:
                         sub_img, drect = self._render_constellation_dirty(
                             flat_snap, g_idx, eff_pos, anim_t, eff_acc, eff_sec, text_col
                         )
-                        surf.upload_rect_rgba(sub_img, drect, prev_rect=self._prev_dirty_rect)
+                        a_c = sub_img.split()[3]
+                        sub_pm = Image.composite(sub_img.convert("RGB"), Image.new("RGB", sub_img.size, (0, 0, 0)), a_c)
+                        sub_pm.putalpha(a_c)
+                        surf.upload_rect_rgba(sub_pm, drect, prev_rect=self._prev_dirty_rect)
                         self._prev_dirty_rect = drect
                         surf.present(pres_target, win_x, win_y, master_alpha=255)
                     elif (not curr_is_fs) and ct and style in ("Fisheye", "Fisheye Visual") and lyrics_snap and idx >= 0 and flat_snap and not in_interlude:
