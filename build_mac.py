@@ -1,6 +1,5 @@
 """Builds SoulsLights.app and SoulsLights-macOS.dmg cleanly on macOS."""
 import os
-import plistlib
 import shutil
 import subprocess
 import sys
@@ -23,6 +22,7 @@ def main():
 
     dist_dir = os.path.join(BASE_DIR, "dist")
     build_dir = os.path.join(BASE_DIR, "build")
+    signing_identity = os.environ.get("MACOS_SIGNING_IDENTITY", "").strip()
     shutil.rmtree(dist_dir, ignore_errors=True)
     shutil.rmtree(build_dir, ignore_errors=True)
 
@@ -39,27 +39,15 @@ def main():
         print("Error: dist/SoulsLights.app was not created.")
         sys.exit(1)
 
-    # Ensure Info.plist metadata is complete before codesign
-    plist_path = os.path.join(app_path, "Contents", "Info.plist")
-    if os.path.exists(plist_path):
-        with open(plist_path, "rb") as pf:
-            plist_data = plistlib.load(pf)
-        plist_data.update({
-            "CFBundleName": "SoulsLights",
-            "CFBundleDisplayName": "SoulsLights",
-            "CFBundleExecutable": "SoulsLights",
-            "CFBundlePackageType": "APPL",
-            "CFBundleIdentifier": "com.soulslights.app",
-            "CFBundleVersion": "2.2.0",
-            "CFBundleShortVersionString": "2.2.0",
-            "NSHighResolutionCapable": True,
-            "NSRequiresAquaSystemAppearance": False,
-        })
-        with open(plist_path, "wb") as pf:
-            plistlib.dump(plist_data, pf)
-
-    # Ad-hoc codesign with explicit bundle identifier so macOS LaunchServices indexes cleanly
-    subprocess.run(["codesign", "--force", "--deep", "--sign", "-", "--identifier", "com.soulslights.app", app_path], check=False)
+    if signing_identity:
+        # PyInstaller signs the embedded code. Grant Apple Events to the app itself.
+        subprocess.run([
+            "codesign", "--force", "--sign", signing_identity,
+            "--options", "runtime", "--timestamp",
+            "--entitlements", os.path.join("macos", "release.entitlements"),
+            app_path,
+        ], check=True)
+    subprocess.run(["codesign", "--verify", "--deep", "--strict", app_path], check=True)
 
     dmg_staging = os.path.join(dist_dir, "_dmg_stage")
     os.makedirs(dmg_staging, exist_ok=True)
@@ -79,6 +67,12 @@ def main():
         "-ov", "-format", "UDZO",
         dmg_out,
     ], check=True)
+    if signing_identity:
+        subprocess.run([
+            "codesign", "--sign", signing_identity, "--timestamp",
+            "--identifier", "com.soulslights.dmg", dmg_out,
+        ], check=True)
+        subprocess.run(["codesign", "--verify", "--strict", dmg_out], check=True)
     shutil.rmtree(dmg_staging, ignore_errors=True)
 
     print("\nMAC BUILD SUCCESSFUL!")

@@ -68,7 +68,7 @@ SoulsLights includes 10 motion themes:
 > **macOS Permissions:**
 > - When first running on macOS, allow **Accessibility** permissions under *System Settings → Privacy & Security → Accessibility* if prompted, enabling click-through window detection.
 > - For Apple Music / Spotify track sync on macOS, grant **Automation** permission when requested.
-> - If you see an *"unidentified developer"* prompt on first launch, right-click `SoulsLights.app` and choose **Open**.
+> - Official macOS releases built by the release workflow use a Developer ID signature and an Apple notarization ticket.
 
 ---
 
@@ -103,6 +103,21 @@ python build_exe.py
 pyinstaller --name "SoulsLights" --windowed --icon "app_icon.icns" main.py
 ```
 *(Outputs `dist/SoulsLights.app`)*
+
+#### Publishing a macOS release
+
+The release workflow signs the app and DMG, notarizes the DMG, and verifies the stapled ticket before publishing. Configure these values in the repository's Actions settings before running a tagged release.
+
+| Actions setting | Value |
+| --- | --- |
+| Variable `MACOS_SIGNING_IDENTITY` | Full name of the Developer ID Application certificate, including the team ID |
+| Secret `MACOS_SIGNING_P12` | Base64-encoded PKCS#12 export of that certificate and private key |
+| Secret `MACOS_SIGNING_P12_PASSWORD` | PKCS#12 export password |
+| Secret `APPLE_NOTARY_ID` | Apple Account email for notarization |
+| Secret `APPLE_NOTARY_TEAM_ID` | Apple Developer team ID |
+| Secret `APPLE_NOTARY_PASSWORD` | App-specific password for that Apple Account |
+
+Local builds can still use `bash macos/build_mac.sh` with PyInstaller's ad-hoc signing. Test a release by downloading its DMG on a Mac that hasn't run that build, opening the app from Applications, and checking the Spotify and Apple Music Automation prompts.
 
 ---
 
